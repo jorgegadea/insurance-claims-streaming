@@ -1,0 +1,11 @@
+# Remote state for shared use. Create the bucket once (versioned, private), then:
+#   cp backend.tf.example backend.tf && terraform init -migrate-state
+terraform {
+  backend "s3" {
+    bucket       = "CHANGE-ME-tfstate"
+    key          = "insurance-claims-streaming/dev/terraform.tfstate"
+    region       = "eu-west-1"
+    encrypt      = true
+    use_lockfile = true # S3-native locking (Terraform >= 1.10), no DynamoDB table
+  }
+}

@@ -1,0 +1,10 @@
+# cp terraform.tfvars.example terraform.tfvars  (terraform.tfvars is git-ignored)
+region        = "eu-west-1"
+azs           = ["eu-west-1a", "eu-west-1b"]
+budget_emails = ["you@example.com"]
+alert_emails  = ["you@example.com"]
+
+# Demo session: true, apply, run, then back to false and apply (infra/README.md)
+runtime_enabled       = false
+flink_running         = false
+lake_schedule_enabled = false
