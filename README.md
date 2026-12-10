@@ -5,8 +5,9 @@
 Real-time insurance claims pipeline: synthetic policy/claim events → **Kafka (Avro + Schema
 Registry)** → **Flink** (dedup, event-time ordering, stateful fraud rules, DLQ,
 exactly-once) → **Spark → Delta Lake** medallion with a **Kimball** Gold layer. Runs locally
-with Docker Compose. Every run is checked automatically against the generator's ground
-truth, both in Kafka and in the lake.
+with Docker Compose, and on AWS (MSK Serverless, Managed Flink, EMR Serverless) through
+Terraform with the same code. Every run is checked automatically against the generator's
+ground truth, both in Kafka and in the lake.
 
 ```mermaid
 flowchart LR
@@ -28,8 +29,9 @@ flowchart LR
     SV -->|rebuild| GD[Gold<br/>dim_policy SCD2 · fact_claim · aggs]
 ```
 
-> 🚧 Phases 1–5 done (rules engine, event contract + generator, Flink job, Spark/Delta
-> lakehouse, observability + data quality + DLQ operations). Next: Terraform for AWS.
+> Phases 1–6 done: rules engine, event contract + generator, Flink job, Spark/Delta
+> lakehouse, observability + data quality + DLQ operations, and the AWS deployment in
+> Terraform ([infra/README.md](infra/README.md)).
 
 ## Quickstart (Docker, ~10 min the first time)
 
@@ -131,9 +133,13 @@ design and the four bugs the e2e runs found are in
 - [0005](docs/adr/0005-observability-and-data-quality.md): Prometheus metrics with
   labelled business counters, alerts and dashboard as code, metrics verified against the
   ground truth in CI, declarative data quality with history, and DLQ triage/replay.
-- [0004](docs/adr/0004-lakehouse-delta-medallion.md): Spark 4.1 + Delta 4.2, the line
-  Amazon EMR 8.2 LTS ships. Silver uses commutative MERGEs (order- and replay-independent);
-  Gold is a Kimball star. The ADR explains why Delta and not Iceberg.
+- [0004](docs/adr/0004-lakehouse-delta-medallion.md): Spark 4.1.1 + Delta 4.2.0, exactly
+  what Amazon EMR `emr-spark-8.1.0` (LTS) ships. Silver uses commutative MERGEs (order- and
+  replay-independent); Gold is a Kimball star. The ADR explains why Delta and not Iceberg.
+- [0006](docs/adr/0006-aws-deployment-serverless-terraform.md): AWS on serverless
+  services with the same code behind three switches (wire format, registry, Kafka auth),
+  private VPC without NAT, a runtime layer that is off by default, and Terraform verified in
+  CI without an account (mocked plans + least-privilege assertions on the IAM policies).
 
 ## Components
 
@@ -163,9 +169,15 @@ Every valid event goes to `validated` with its `decision` (`accept`/`flag`/`reje
 failed rules (`rule_id` + `rule_version`). `flag` and `reject` events also go to `alerts`.
 
 **Flink job** (`flink_jobs/`). `core/` is pure Python (decoder, state, ordering processor,
-payloads). `claims_job.py` is the PyFlink wiring.
+payloads, runtime config). `claims_job.py` is the PyFlink wiring.
 
-**Lakehouse** (`spark_jobs/`, `python -m spark_jobs {all,check,sql}`):
+**Clients** (`clients/`). Kafka and schema-registry connectivity shared by the producer, the
+job and the tools. These switches are the only difference between the local stack and AWS:
+- wire format: Confluent's 5-byte header or Glue's 18-byte header;
+- registry: Redpanda REST or Glue via boto3;
+- Kafka auth: plaintext or MSK IAM, for librdkafka and for Java clients.
+
+**Lakehouse** (`spark_jobs/`, `python -m spark_jobs {all,check,dq,sql}[,...]`):
 
 | Layer | Table | Grain / key | Notes |
 |---|---|---|---|
@@ -240,6 +252,34 @@ make test-spark         # Silver/Gold on local Spark + Delta (JVM + Python 3.11)
   the unknown member and the absence of null foreign keys.
 - **CI** runs four jobs: unit tests, Flink integration, Spark (including the DQ engine),
   and an e2e run of the full Docker stack (Kafka, metrics, lake and DQ checks).
+
+## Deploy on AWS
+
+```mermaid
+flowchart LR
+    T[ECS Fargate task<br/>generator · verifier · topics] -->|IAM, Glue wire format| M[(MSK Serverless)]
+    GSR[[Glue Schema Registry]] -.-> T
+    M --> F[Managed Flink<br/>same PyFlink job]
+    GSR -.-> F
+    F --> M
+    M --> E[EMR Serverless<br/>spark_jobs all,dq]
+    E --> S3[(S3 Delta lake)]
+    S3 --> C[Glue Catalog] --> A[Athena]
+    F -. metrics .-> CW[CloudWatch alarms] --> SNS[SNS]
+```
+
+`infra/terraform` deploys it. All of it runs in private subnets with no NAT gateway: S3 is
+reached through a gateway endpoint, and Glue, CloudWatch Logs, ECR and STS through
+interface endpoints. The billed layer is behind `runtime_enabled`, which is off by default.
+A demo session costs **≈ $1.10/hour**, and leaving it on for a month would cost about $800,
+which is why it is off by default and why there is a budget alert. The cost table, the deploy
+steps and what is verified only on a real deploy are in [infra/README.md](infra/README.md).
+
+The code doesn't fork for AWS: `clients/` switches the wire format (Confluent ↔ Glue), the
+registry client, and Kafka auth (plaintext ↔ MSK IAM). The Flink job reads its flags from
+the Managed Flink runtime properties. `make aws-package` builds the artifacts and checks
+them against what Terraform tells the services to load. The whole local e2e suite also
+passes with the Managed Flink dependency jar in place of the local Kafka connector.
 
 ## What I'd do in production
 
@@ -321,6 +361,10 @@ staging before promotion.
 - Locally the lake is a Docker volume, not S3: MinIO no longer publishes free images, and
   an emulator would not reproduce S3 semantics. On AWS, `LAKE_ROOT=s3://...` on EMR
   Serverless.
+- The AWS stack is verified in CI with mocked and offline plans, not against a live account.
+  [infra/README.md](infra/README.md#known-gaps-to-check-on-the-first-real-deploy) lists what
+  only a real deploy can confirm: Kafka transactions on MSK Serverless (with an
+  at-least-once fallback), the EMR Delta jar paths, and the CloudWatch metric names.
 
 ## Roadmap
 
@@ -329,4 +373,4 @@ staging before promotion.
 - [x] Phase 3: Docker Compose (Redpanda, Schema Registry, Flink) + PyFlink job, exactly-once, chaos test
 - [x] Phase 4: Spark → Delta Bronze/Silver (idempotent MERGE) → Gold (Kimball, SCD2)
 - [x] Phase 5: observability (Prometheus/Grafana, alerts, runbook), data quality, DLQ replay
-- [ ] Phase 6: Terraform (AWS: MSK Serverless, Managed Flink, EMR Serverless) + cost notes
+- [x] Phase 6: Terraform (AWS: MSK Serverless, Managed Flink, EMR Serverless, Glue, Athena, CloudWatch) + cost per hour

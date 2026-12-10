@@ -8,6 +8,19 @@ stack. On AWS the equivalents are the MSK/Managed Flink consoles and CloudWatch.
 Prometheus alerts <http://localhost:9090/alerts>, Flink UI <http://localhost:8081>, Redpanda
 Console <http://localhost:8080>.
 
+**On AWS** (infra/README.md), the CloudWatch alarms `claims-dev-<AlertName>` carry the
+same names, so the sections below apply. They notify the `claims-dev-alerts` SNS topic.
+RuleHitRateAnomaly has no CloudWatch twin; use the custom metric `rule_hits` per `rule_id`.
+
+| Local | AWS |
+|---|---|
+| Flink UI, `flink list` | Managed Flink console → *Open Apache Flink dashboard*; `aws kinesisanalyticsv2 describe-application --application-name claims-dev` |
+| `docker compose logs taskmanager` | `aws logs tail /aws/kinesis-analytics/claims-dev --since 30m` |
+| `rpk group describe claims-rules` | CloudWatch `AWS/Kafka` `MaxOffsetLag` (Consumer Group = claims-rules) |
+| restart from checkpoint | `aws kinesisanalyticsv2 start-application ... RESTORE_FROM_LATEST_SNAPSHOT` (default in Terraform) |
+| tools container | `infra/scripts/run_task.sh <command>` |
+| `make lake` | `infra/scripts/run_lake.sh` |
+
 ```bash
 docker compose exec jobmanager flink list                         # running jobs
 docker compose logs --tail=200 taskmanager                        # task errors

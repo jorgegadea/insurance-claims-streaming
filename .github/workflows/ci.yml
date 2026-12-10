@@ -37,6 +37,31 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - run: make test-spark
 
+  terraform:
+    # AWS stack without an account: fmt, validate, tflint (AWS ruleset), terraform test
+    # (mocked plans + least-privilege assertions on the rendered IAM policies)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with: { terraform_version: "1.17.3", terraform_wrapper: false }
+      - uses: terraform-linters/setup-tflint@v6
+        with: { tflint_version: "v0.66.0" }
+      - run: make tf-check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}  # tflint --init downloads the AWS ruleset
+
+  aws-artifacts:
+    # Managed Flink zip + EMR Serverless zip/jar, checked against what Terraform passes to
+    # the services; the job's modules are imported from the zip with CPython 3.11
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: "17", cache: maven }
+      - uses: astral-sh/setup-uv@v7
+      - run: make aws-package
+
   e2e:
     # full stack: generator -> Kafka -> Flink -> verify -> Spark lake -> lake checks
     needs: [python]

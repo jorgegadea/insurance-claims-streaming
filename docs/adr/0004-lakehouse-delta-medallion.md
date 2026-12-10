@@ -10,9 +10,9 @@ replays and late events, give finance/fraud a dimensional model, and map 1:1 to 
 
 ## Decision
 
-**Engine and versions.** Spark 4.1 + Delta Lake 4.2. That is the line Amazon EMR 8.2 (LTS,
-Nov 2026) ships: Spark 4.1.3 + Delta 4.2.0. The `delta-spark` 4.2.0 pip package pins
-`pyspark <= 4.1.1`, so the image uses 4.1.1, a patch release of the same line. Jars are
+**Engine and versions.** Spark 4.1.1 + Delta Lake 4.2.0: exactly what Amazon EMR
+`emr-spark-8.1.0` (LTS, Sep 2026) ships, and what EMR Serverless runs in ADR 0006. (EMR 8.2
+moved to Spark 4.1.3, but the `delta-spark` 4.2.0 pip package pins `pyspark <= 4.1.1`.) Jars are
 baked into the image with SHA-1 verification, so nothing is resolved from Maven at runtime.
 
 **Layers** (`spark_jobs/`):
