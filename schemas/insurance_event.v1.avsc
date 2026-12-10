@@ -1,0 +1,65 @@
+{
+  "type": "record",
+  "name": "InsuranceEvent",
+  "namespace": "io.github.jgadea.insurance.events",
+  "doc": "Policy and claim lifecycle events. Topic insurance.events.raw, key = policy_id (per-policy ordering). Subject insurance.events.raw-value, compatibility BACKWARD.",
+  "fields": [
+    {
+      "name": "event_id",
+      "type": {"type": "string", "logicalType": "uuid"},
+      "doc": "Idempotency key end-to-end (Flink dedup, Delta MERGE)."
+    },
+    {
+      "name": "event_type",
+      "type": {
+        "type": "enum",
+        "name": "EventType",
+        "symbols": [
+          "policy_created",
+          "policy_updated",
+          "claim_opened",
+          "claim_updated",
+          "claim_paid",
+          "claim_rejected"
+        ]
+      }
+    },
+    {
+      "name": "event_time",
+      "type": {"type": "long", "logicalType": "timestamp-millis"},
+      "doc": "Business event time (UTC). Watermarks are built on this, never on Kafka timestamps."
+    },
+    {"name": "policy_id", "type": "string"},
+    {
+      "name": "payload",
+      "type": [
+        {
+          "type": "record",
+          "name": "PolicyPayload",
+          "fields": [
+            {"name": "product", "type": {"type": "enum", "name": "Product", "symbols": ["auto", "home", "health"]}},
+            {"name": "province", "type": "string"},
+            {"name": "coverage_limit", "type": {"type": "bytes", "logicalType": "decimal", "precision": 12, "scale": 2}},
+            {"name": "annual_premium", "type": {"type": "bytes", "logicalType": "decimal", "precision": 12, "scale": 2}},
+            {"name": "start_date", "type": {"type": "int", "logicalType": "date"}},
+            {"name": "end_date", "type": {"type": "int", "logicalType": "date"}}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "ClaimPayload",
+          "fields": [
+            {"name": "claim_id", "type": "string"},
+            {
+              "name": "amount",
+              "type": ["null", {"type": "bytes", "logicalType": "decimal", "precision": 12, "scale": 2}],
+              "default": null,
+              "doc": "Estimated (opened/updated) or paid amount. Null on claim_rejected."
+            },
+            {"name": "cause", "type": ["null", "string"], "default": null}
+          ]
+        }
+      ]
+    }
+  ]
+}

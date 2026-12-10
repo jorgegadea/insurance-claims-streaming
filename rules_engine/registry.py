@@ -12,6 +12,7 @@ from rules_engine.models import Severity
 from rules_engine.rules import RULE_CLASSES
 
 SUPPORTED_CONFIG_VERSION = 1
+DEFAULT_CONFIG = Path(__file__).parent / "config" / "rules.yaml"
 
 
 def load_rules_from_dict(config: dict[str, Any]) -> list[Rule]:
