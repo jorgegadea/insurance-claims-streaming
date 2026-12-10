@@ -102,6 +102,20 @@ services:
     volumes:
       - flink-data:/flink-data
 
+  # lake jobs: `docker compose run --rm spark python -m spark_jobs {all,check,sql}`
+  spark:
+    build:
+      context: .
+      dockerfile: docker/spark/Dockerfile
+    image: insurance-claims-spark:local
+    profiles: ["tools"]
+    environment:
+      KAFKA_BOOTSTRAP: redpanda:9092
+      PYSPARK_SUBMIT_ARGS: --driver-memory 2g pyspark-shell
+    volumes:
+      - lake:/lake
+      - ./data:/data
+
   # generator / verifier: `docker compose run --rm tools python -m ...`
   tools:
     image: insurance-claims-flink:local
@@ -113,3 +127,4 @@ services:
 
 volumes:
   flink-data:
+  lake:

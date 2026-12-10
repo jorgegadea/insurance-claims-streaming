@@ -1,0 +1,18 @@
+# Maven artifacts added to PySpark's own jars (Spark 4.1.1, Scala 2.13). Resolved once with
+# ivy (spark.jars.packages=delta-spark_2.13:4.2.0,spark-sql-kafka-0-10_2.13:4.1.1), minus
+# everything Spark already ships. Baked into the image: no Maven access at runtime.
+# group:artifact:version
+io.delta:delta-spark_2.13:4.2.0
+io.delta:delta-storage:4.2.0
+io.delta:delta-kernel-api:4.2.0
+io.delta:delta-kernel-defaults:4.2.0
+io.delta:delta-kernel-unitycatalog:4.2.0
+io.unitycatalog:unitycatalog-client:0.4.1
+javax.annotation:javax.annotation-api:1.3.2
+# ivy picks 2.13.5; aligned with the jackson 2.20 that Spark 4.1 ships
+com.fasterxml.jackson.datatype:jackson-datatype-jdk8:2.20.0
+commons-logging:commons-logging:1.3.0
+org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.1
+org.apache.spark:spark-token-provider-kafka-0-10_2.13:4.1.1
+org.apache.kafka:kafka-clients:3.9.1
+org.apache.commons:commons-pool2:2.12.1

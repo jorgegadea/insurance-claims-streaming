@@ -1,4 +1,4 @@
-.PHONY: install lint typecheck test cov check test-flink generate up submit produce verify demo chaos status cancel logs down
+.PHONY: install lint typecheck test cov check test-flink test-spark generate up submit produce verify lake verify-lake sql demo chaos status cancel logs down
 
 COMPOSE := docker compose
 RUN_DIR := /data/run
@@ -27,12 +27,16 @@ check: lint typecheck cov
 test-flink:  ## real PyFlink pipeline on a local mini-cluster (JVM + Python 3.11)
 	uv run --python 3.11 --with apache-flink==1.20.1 --with "setuptools<81" pytest tests/integration
 
+test-spark:  ## Silver/Gold transformations on local Spark + Delta (JVM + Python 3.11)
+	uv run --python 3.11 --with pyspark==4.1.1 --with delta-spark==4.2.0 pytest tests/spark
+
 generate:  ## offline sample: data/sample/{events,labels}.jsonl + summary.json
 	uv run python -m generator --policies $(POLICIES) --seed 42
 
 # --- local stack ---
 up:
-	$(COMPOSE) up -d --build --wait
+	$(COMPOSE) --profile tools build
+	$(COMPOSE) up -d --wait
 
 submit:
 	$(COMPOSE) exec -T jobmanager /opt/app/submit.sh
@@ -47,7 +51,17 @@ verify:
 	$(COMPOSE) run --rm tools python -m tools.verify_run \
 		--labels $(RUN_DIR)/labels.jsonl --summary $(RUN_DIR)/summary.json
 
-demo: up submit produce verify
+lake:  ## Kafka -> Bronze -> Silver (MERGE) -> Gold, availableNow
+	$(COMPOSE) run --rm spark python -m spark_jobs all
+
+verify-lake:
+	$(COMPOSE) run --rm spark python -m spark_jobs check --labels $(RUN_DIR)/labels.jsonl
+
+Q ?= SELECT * FROM gold_agg_claims_monthly ORDER BY year_month, product
+sql:  ## make sql Q="SELECT ..."  (views: bronze_*, silver_*, gold_*)
+	$(COMPOSE) run --rm spark python -m spark_jobs sql "$(Q)"
+
+demo: up submit produce verify lake verify-lake
 
 chaos:  ## kill -9 the TaskManager mid-stream, then verify (fresh stack: make down up submit chaos)
 	./scripts/chaos.sh

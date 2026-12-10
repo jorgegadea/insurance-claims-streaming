@@ -27,17 +27,29 @@ jobs:
       - uses: astral-sh/setup-uv@v3
       - run: make test-flink
 
+  spark:
+    # Silver/Gold transformations on local Spark + Delta (MERGE order/replay independence)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: astral-sh/setup-uv@v3
+      - run: make test-spark
+
   e2e:
-    # docker compose stack: Redpanda + Flink, generator -> job -> verify against ground truth
+    # full stack: generator -> Kafka -> Flink -> verify -> Spark lake -> lake checks
     needs: [python]
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - run: make up
       - run: make submit
       - run: make produce
       - run: make verify
+      - run: make lake
+      - run: make verify-lake
       - if: failure()
         run: docker compose logs --tail=300 jobmanager taskmanager
       - if: always()
