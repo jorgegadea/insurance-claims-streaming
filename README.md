@@ -28,8 +28,8 @@ flowchart LR
     SV -->|rebuild| GD[Gold<br/>dim_policy SCD2 · fact_claim · aggs]
 ```
 
-> 🚧 Phases 1–4 done (rules engine, event contract + generator, Flink job, Spark/Delta
-> lakehouse). Next: data quality + observability, then Terraform for AWS.
+> 🚧 Phases 1–5 done (rules engine, event contract + generator, Flink job, Spark/Delta
+> lakehouse, observability + data quality + DLQ operations). Next: Terraform for AWS.
 
 ## Quickstart (Docker, ~10 min the first time)
 
@@ -37,9 +37,10 @@ Requires Docker (Desktop) with about 6 GB of RAM. The first run builds two image
 and Spark, about 1.5 GB each.
 
 ```bash
-make demo          # up → Flink job → 4.8k events → verify Kafka → Spark lake → verify lake
+make demo          # up → Flink job → 4.8k events → verify Kafka, metrics → lake → verify lake, DQ
 make sql Q="SELECT * FROM gold_agg_claims_monthly ORDER BY year_month, product"
 make chaos         # on a fresh stack: kill -9 the TaskManager mid-stream, verify again
+make dlq-replay    # DLQ triage (dry run); APPLY=1 replays the repairable records
 make down
 ```
 
@@ -49,6 +50,8 @@ On Windows without `make`, run `powershell -ExecutionPolicy Bypass -File scripts
 |---|---|
 | Flink Web UI | http://localhost:8081 |
 | Redpanda Console (topics, messages, schemas) | http://localhost:8080 |
+| Grafana (dashboard *Insurance claims pipeline*) | http://localhost:3000 |
+| Prometheus (targets, alert rules) | http://localhost:9090 |
 
 The job running in the Flink UI: parse + DLQ, dedup keyed by `event_id`, and rules keyed by
 `policy_id` with four exactly-once sinks. The low watermark is per partition.
@@ -125,6 +128,9 @@ design and the four bugs the e2e runs found are in
   decoder (poison → DLQ), dedup then an event-time ordering buffer per policy. Late data
   is processed and flagged, never dropped. Watermarks are per Kafka partition at the
   source. Sinks are exactly-once.
+- [0005](docs/adr/0005-observability-and-data-quality.md): Prometheus metrics with
+  labelled business counters, alerts and dashboard as code, metrics verified against the
+  ground truth in CI, declarative data quality with history, and DLQ triage/replay.
 - [0004](docs/adr/0004-lakehouse-delta-medallion.md): Spark 4.1 + Delta 4.2, the line
   Amazon EMR 8.2 LTS ships. Silver uses commutative MERGEs (order- and replay-independent);
   Gold is a Kimball star. The ADR explains why Delta and not Iceberg.
@@ -181,10 +187,43 @@ GROUP BY p.product
 --  auto 444 | 27.4 | 40    health 279 | 26.3 | 14    home 186 | 26.1 | 31    unknown 10 | - | 10
 ```
 
+## Operations: observability, data quality, DLQ
+
+![Grafana dashboard](docs/img/grafana-dashboard.png)
+
+- **Metrics.** Flink's Prometheus reporter provides restarts, checkpoints, backpressure,
+  watermarks and source lag (`pendingRecords`). On top of that the job exports labelled
+  business counters: DLQ records by `dlq_reason`, rule hits by `rule_id`, decisions and
+  duplicates dropped.
+- **Alerts** ([`alerts.yml`](observability/prometheus/alerts.yml)). Nine rules (job down,
+  restart loop, checkpoints failing or slow, backpressure, lag, DLQ rate > 1%, a rule
+  firing 3× its baseline, late events > 5%). Each one links to its entry in the
+  **[runbook](docs/runbook.md)**.
+- **`make verify-metrics`.** Checks that the dashboard numbers match the ground truth (8
+  checks). Observability is tested in CI like everything else.
+- **`make dq`.** Runs 26 declarative checks
+  ([`quality.yaml`](spark_jobs/config/quality.yaml)) on Silver/Gold: keys, foreign keys,
+  business invariants, SCD2 validity and plausibility. `error` fails the run and `warn`
+  reports; results are kept in the `quality_results` Delta table.
+- **`make dlq-replay`.** Triages the DLQ into `repair` (JSON from a misconfigured producer
+  → Avro), `retry`, `review` (business errors, exported) and `drop`. With `APPLY=1` it
+  re-produces the repairable records. It is idempotent: replayed events keep their
+  `event_id`, so a second replay adds nothing.
+
+```
+== metrics vs ground truth ==                     == data quality ==
+  [ok] parsed_records 4818 = emissions - malformed  26 checks: 25 passed, 1 warnings, 0 failed
+  [ok] duplicates_dropped 84 = injected 84          (warn: no_future_dated_events, by design:
+  [ok] dlq_records by reason = ground truth          the generator simulates all of 2026)
+  [ok] alert records 95 = flag+reject decisions 95
+  [ok] no paging alerts firing                    == DLQ triage: 24 records ==
+                                                    repair 3 · drop 8 · review 13
+```
+
 ## Tests
 
 ```bash
-uv sync && make check   # ruff + mypy --strict + 100 unit tests (~97% coverage)
+uv sync && make check   # ruff + mypy --strict + 107 unit tests (~97% coverage)
 make test-flink         # real PyFlink pipeline on a local mini-cluster (JVM + Python 3.11)
 make test-spark         # Silver/Gold on local Spark + Delta (JVM + Python 3.11)
 ```
@@ -199,12 +238,14 @@ make test-spark         # Silver/Gold on local Spark + Delta (JVM + Python 3.11)
 - **Spark tests** shuffle events, split them into random micro-batches and replay one:
   Silver claims must not change. They also check SCD2 validity, the as-of policy version,
   the unknown member and the absence of null foreign keys.
-- **CI** runs four jobs: unit tests, Flink integration, Spark, and an e2e run of the full
-  Docker stack (Kafka and lake checks).
+- **CI** runs four jobs: unit tests, Flink integration, Spark (including the DQ engine),
+  and an e2e run of the full Docker stack (Kafka, metrics, lake and DQ checks).
 
 ## What I'd do in production
 
-The demo proves the semantics. Running this for real would add the following.
+The demo proves the semantics, and Phase 5 adds the operational basics locally (metrics,
+alerts, [runbook](docs/runbook.md), DQ and DLQ replay). Running this for real would add the
+following.
 
 **Monitoring and alerting (SLOs first).**
 - **Freshness.** Watch consumer lag on `insurance.events.raw` (records and seconds) and the
@@ -271,7 +312,10 @@ staging before promotion.
 - Output topics are JSON, not Avro. That keeps PyFlink simple; the schema is documented in
   `flink_jobs/core/serialize.py`.
 - The demo compresses a year into ~10 s, so few events end up behind the watermark in the
-  e2e run. The late path is covered by the unit and simulation tests.
+  e2e run. The late path is covered by the unit and simulation tests, and
+  `make dlq-replay APPLY=1` exercises it end to end (replayed events arrive late).
+- Locally there is no Alertmanager: alerts show in Prometheus and Grafana but are not
+  routed to anyone.
 - Gold is fully rebuilt, which is fine at this size. At scale it would be incremental from
   Silver's Change Data Feed.
 - Locally the lake is a Docker volume, not S3: MinIO no longer publishes free images, and
@@ -284,5 +328,5 @@ staging before promotion.
 - [x] Phase 2: Avro schema + semantic validation + synthetic generator with ground truth
 - [x] Phase 3: Docker Compose (Redpanda, Schema Registry, Flink) + PyFlink job, exactly-once, chaos test
 - [x] Phase 4: Spark → Delta Bronze/Silver (idempotent MERGE) → Gold (Kimball, SCD2)
-- [ ] Phase 5: data quality checks + observability (Prometheus/Grafana) + runbook + DLQ replay tool
+- [x] Phase 5: observability (Prometheus/Grafana, alerts, runbook), data quality, DLQ replay
 - [ ] Phase 6: Terraform (AWS: MSK Serverless, Managed Flink, EMR Serverless) + cost notes
