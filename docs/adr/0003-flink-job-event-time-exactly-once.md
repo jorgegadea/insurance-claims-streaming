@@ -52,7 +52,7 @@ Kafka raw ──► SQL source (value.format=raw, per-partition watermarks on Ka
 | raw → Flink state | exactly-once | offsets in checkpoints, replay from the last checkpoint |
 | app-level duplicates | removed | dedup on `event_id` (TTL 7 d) |
 | Flink → output topics | exactly-once | 2PC Kafka transactions on checkpoint |
-| output → Spark/Silver (next phase) | idempotent | `read_committed` + `MERGE` on `event_id` |
+| output → Bronze/Silver | exactly-once / effectively-once | see ADR 0004 |
 
 ## Evidence
 - `tests/unit/stream/test_job_simulation.py`: the whole job semantics without a JVM.

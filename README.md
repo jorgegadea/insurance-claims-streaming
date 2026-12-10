@@ -2,8 +2,9 @@
 
 Real-time insurance claims pipeline: synthetic policy/claim events → **Kafka (Avro + Schema
 Registry)** → **Flink** (dedup, event-time ordering, stateful fraud rules, DLQ,
-exactly-once) → **Spark → Delta Lake** medallion (next phase). Runs locally with Docker
-Compose. Every run is checked automatically against the generator's ground truth.
+exactly-once) → **Spark → Delta Lake** medallion with a **Kimball** Gold layer. Runs locally
+with Docker Compose. Every run is checked automatically against the generator's ground
+truth, both in Kafka and in the lake.
 
 ```mermaid
 flowchart LR
@@ -17,18 +18,25 @@ flowchart LR
     E --> V[(insurance.events.validated)]
     E --> A[(insurance.alerts)]
     E --> L[(insurance.events.late)]
-    V -.next phase.-> S[Spark → Delta<br/>Bronze/Silver/Gold]
+    V --> B[Bronze<br/>Delta, append]
+    A --> B
+    DLQ --> B
+    L --> B
+    B -->|foreachBatch MERGE<br/>idempotent| SV[Silver<br/>events · claims · alerts]
+    SV -->|rebuild| GD[Gold<br/>dim_policy SCD2 · fact_claim · aggs]
 ```
 
-> 🚧 Phases 1–3 done (rules engine, event contract + generator, Flink job on Docker).
-> Next: Spark → Delta.
+> 🚧 Phases 1–4 done (rules engine, event contract + generator, Flink job, Spark/Delta
+> lakehouse). Next: data quality + observability, then Terraform for AWS.
 
-## Quickstart (Docker, ~5 min the first time)
+## Quickstart (Docker, ~10 min the first time)
 
-Requires Docker (Desktop) with about 4 GB of RAM.
+Requires Docker (Desktop) with about 6 GB of RAM. The first run builds two images: Flink
+and Spark, about 1.5 GB each.
 
 ```bash
-make demo          # up → submit job → produce 4.8k events → verify against ground truth
+make demo          # up → Flink job → 4.8k events → verify Kafka → Spark lake → verify lake
+make sql Q="SELECT * FROM gold_agg_claims_monthly ORDER BY year_month, product"
 make chaos         # on a fresh stack: kill -9 the TaskManager mid-stream, verify again
 make down
 ```
@@ -55,6 +63,21 @@ OK
 "Still buffered" counts the events newer than the last watermark. They wait for event time
 to advance, which stops when the producer does.
 
+Output of `make verify-lake`:
+
+```
+  [ok] bronze has no duplicates (Flink exactly-once + read_committed): 4731 rows / 4731 ids
+  [ok] silver.events = distinct bronze events: 4731
+  [ok] silver.claims = one row per claim: 919
+  [ok] replaying all bronze into silver changes nothing
+  [ok] gold.fact_claim = silver.claims: 919
+  [ok] dim_policy: exactly one current version per policy
+  [ok] every non-accepted event has an alert: 95 flagged / 95 alerts
+  [ok] ground truth: injected fraud reaches silver flagged: 90/90
+  [ok] ground truth: unknown-member claims = orphan claims: 10 policies
+OK
+```
+
 ## Delivery guarantees
 
 | Hop | Guarantee | How |
@@ -63,9 +86,13 @@ to advance, which stops when the producer does.
 | raw → Flink state | exactly-once | offsets in checkpoints (10 s) |
 | duplicates (`event_id`) | removed | keyed dedup, TTL 7 days |
 | Flink → output topics | exactly-once | Kafka transactions committed on checkpoint, `read_committed` |
+| output topics → Bronze | exactly-once | `read_committed` + Structured Streaming checkpoint + Delta sink |
+| Bronze → Silver | effectively-once | at-least-once `foreachBatch` + idempotent, commutative MERGE |
+| Silver → Gold | deterministic | full rebuild, atomic Delta overwrite |
 
 Proven by `make chaos` (`kill -9` of the TaskManager mid-stream, same output as the clean
-run). The design and the four bugs the e2e runs found are in
+run) and by the lake check that replays all of Bronze into Silver without changing it. The
+design and the four bugs the e2e runs found are in
 [ADR 0003](docs/adr/0003-flink-job-event-time-exactly-once.md).
 
 ## Decisions (ADRs)
@@ -79,6 +106,9 @@ run). The design and the four bugs the e2e runs found are in
   decoder (poison → DLQ), dedup then an event-time ordering buffer per policy. Late data
   is processed and flagged, never dropped. Watermarks are per Kafka partition at the
   source. Sinks are exactly-once.
+- [0004](docs/adr/0004-lakehouse-delta-medallion.md): Spark 4.1 + Delta 4.2, the line
+  Amazon EMR 8.2 LTS ships. Silver uses commutative MERGEs (order- and replay-independent);
+  Gold is a Kimball star. The ADR explains why Delta and not Iceberg.
 
 ## Components
 
@@ -110,11 +140,34 @@ failed rules (`rule_id` + `rule_version`). `flag` and `reject` events also go to
 **Flink job** (`flink_jobs/`). `core/` is pure Python (decoder, state, ordering processor,
 payloads). `claims_job.py` is the PyFlink wiring.
 
+**Lakehouse** (`spark_jobs/`, `python -m spark_jobs {all,check,sql}`):
+
+| Layer | Table | Grain / key | Notes |
+|---|---|---|---|
+| Bronze | `validated`, `alerts`, `late`, `dlq` | one row per Kafka record | raw JSON + topic/partition/offset, partitioned by ingest date |
+| Silver | `events` | `event_id` | typed (`decimal(12,2)`), decision + failed rules |
+| Silver | `claims` | `claim_id` | current state; the MERGE gives the same result in any order |
+| Silver | `alerts` | `alert_id` | |
+| Gold | `dim_policy` | `policy_sk` | **SCD2** (coverage upgrades), `-1` unknown member |
+| Gold | `dim_date` | `date_key` yyyymmdd | `-1` = n/a (open claims) |
+| Gold | `fact_claim` | `claim_id` | accumulating snapshot, policy version as of the opening |
+| Gold | `agg_claims_monthly`, `agg_alerts_daily`, `agg_dlq_daily` | | KPIs, alerts per rule, DLQ per reason |
+
+```sql
+-- make sql Q="..."   (views: bronze_*, silver_*, gold_*)
+SELECT p.product, count(*) AS claims, round(avg(f.days_to_close), 1) AS avg_days,
+       sum(cast(f.is_flagged AS int)) AS flagged
+FROM gold_fact_claim f JOIN gold_dim_policy p USING (policy_sk)
+GROUP BY p.product
+--  auto 444 | 27.4 | 40    health 279 | 26.3 | 14    home 186 | 26.1 | 31    unknown 10 | - | 10
+```
+
 ## Tests
 
 ```bash
 uv sync && make check   # ruff + mypy --strict + 100 unit tests (~97% coverage)
 make test-flink         # real PyFlink pipeline on a local mini-cluster (JVM + Python 3.11)
+make test-spark         # Silver/Gold on local Spark + Delta (JVM + Python 3.11)
 ```
 
 - **Unit tests** cover the rules, the Avro decoding (including schema evolution v1 ← v2),
@@ -124,8 +177,11 @@ make test-flink         # real PyFlink pipeline on a local mini-cluster (JVM + P
   injected fraud, and less than 1% false positives on legit claims.
 - **The integration test** runs the PyFlink pipeline (state, TTL, timers, side outputs)
   on a mini-cluster.
-- **CI** runs three jobs: unit tests, the Flink integration test, and an e2e run of the
-  Docker stack.
+- **Spark tests** shuffle events, split them into random micro-batches and replay one:
+  Silver claims must not change. They also check SCD2 validity, the as-of policy version,
+  the unknown member and the absence of null foreign keys.
+- **CI** runs four jobs: unit tests, Flink integration, Spark, and an e2e run of the full
+  Docker stack (Kafka and lake checks).
 
 ## Known limitations
 
@@ -137,12 +193,17 @@ make test-flink         # real PyFlink pipeline on a local mini-cluster (JVM + P
   `flink_jobs/core/serialize.py`.
 - The demo compresses a year into ~10 s, so few events end up behind the watermark in the
   e2e run. The late path is covered by the unit and simulation tests.
+- Gold is fully rebuilt, which is fine at this size. At scale it would be incremental from
+  Silver's Change Data Feed.
+- Locally the lake is a Docker volume, not S3: MinIO no longer publishes free images, and
+  an emulator would not reproduce S3 semantics. On AWS, `LAKE_ROOT=s3://...` on EMR
+  Serverless.
 
 ## Roadmap
 
 - [x] Phase 1: Rules engine + unit tests + CI
 - [x] Phase 2: Avro schema + semantic validation + synthetic generator with ground truth
 - [x] Phase 3: Docker Compose (Redpanda, Schema Registry, Flink) + PyFlink job, exactly-once, chaos test
-- [ ] Phase 4: Spark → Delta Bronze/Silver (MERGE) → Gold (Kimball)
-- [ ] Phase 5: data quality checks + observability (Prometheus/Grafana)
+- [x] Phase 4: Spark → Delta Bronze/Silver (idempotent MERGE) → Gold (Kimball, SCD2)
+- [ ] Phase 5: data quality checks + observability (Prometheus/Grafana) + runbook
 - [ ] Phase 6: Terraform (AWS: MSK Serverless, Managed Flink, EMR Serverless) + cost notes
