@@ -1,0 +1,10 @@
+# Runtime deps of the Flink image (Python 3.11). Kept out of pyproject.toml on purpose:
+# apache-flink is heavy, needs a JVM and does not support Python >= 3.12, so it must not
+# enter the dev lockfile.
+apache-flink==1.20.1
+# apache-beam (pulled by PyFlink 1.20) still imports pkg_resources, removed in setuptools 81
+setuptools<81
+confluent-kafka[avro]==2.16.2
+fastavro>=1.9
+faker>=30
+pyyaml>=6.0

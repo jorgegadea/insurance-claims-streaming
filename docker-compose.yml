@@ -1,0 +1,115 @@
+name: insurance-claims
+
+x-flink-properties: &flink-properties
+  FLINK_PROPERTIES: |
+    jobmanager.rpc.address: jobmanager
+    jobmanager.memory.process.size: 1024m
+    taskmanager.memory.process.size: 2048m
+    taskmanager.numberOfTaskSlots: 2
+    parallelism.default: 2
+    python.executable: /opt/venv/bin/python
+    python.client.executable: /opt/venv/bin/python
+    state.backend.type: hashmap
+    state.checkpoints.dir: file:///flink-data/checkpoints
+    state.savepoints.dir: file:///flink-data/savepoints
+    execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+    restart-strategy.type: fixed-delay
+    restart-strategy.fixed-delay.attempts: 10
+    restart-strategy.fixed-delay.delay: 10 s
+
+services:
+  redpanda:
+    image: redpandadata/redpanda:v24.3.18
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=1G
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --schema-registry-addr=internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr=redpanda:33145
+      - --advertise-rpc-addr=redpanda:33145
+    ports:
+      - "19092:19092"   # Kafka (from the host)
+      - "18081:18081"   # Schema Registry (from the host)
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  topics:
+    image: redpandadata/redpanda:v24.3.18
+    depends_on:
+      redpanda: { condition: service_healthy }
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        create() { rpk -X brokers=redpanda:9092 topic create "$$@" || true; }
+        # raw: CreateTime = event_time of a simulated past year, so time-based retention
+        # would delete it at once. Infinite retention for the demo only.
+        create insurance.events.raw       -p 3 -c retention.ms=-1
+        # outputs: broker sets the timestamp at append => retention by wall clock
+        out="-c message.timestamp.type=LogAppendTime"
+        create insurance.events.validated -p 3 $$out
+        create insurance.alerts           -p 1 $$out
+        create insurance.events.late      -p 1 $$out
+        create insurance.events.dlq       -p 1 $$out -c retention.ms=2592000000
+        rpk -X brokers=redpanda:9092 topic list
+    restart: "no"
+
+  console:
+    image: redpandadata/console:v2.8.10
+    depends_on:
+      redpanda: { condition: service_healthy }
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+      KAFKA_SCHEMAREGISTRY_ENABLED: "true"
+      KAFKA_SCHEMAREGISTRY_URLS: http://redpanda:8081
+    ports:
+      - "8080:8080"     # Redpanda Console (topics, messages, schemas)
+
+  jobmanager:
+    build:
+      context: .
+      dockerfile: docker/flink/Dockerfile
+    image: insurance-claims-flink:local
+    command: jobmanager
+    depends_on:
+      topics: { condition: service_completed_successfully }
+    environment:
+      <<: *flink-properties
+    ports:
+      - "8081:8081"     # Flink Web UI
+    volumes:
+      - flink-data:/flink-data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8081/overview"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  taskmanager:
+    image: insurance-claims-flink:local
+    command: taskmanager
+    depends_on:
+      jobmanager: { condition: service_healthy }
+    environment:
+      <<: *flink-properties
+    volumes:
+      - flink-data:/flink-data
+
+  # generator / verifier: `docker compose run --rm tools python -m ...`
+  tools:
+    image: insurance-claims-flink:local
+    profiles: ["tools"]
+    entrypoint: []
+    working_dir: /opt/app
+    volumes:
+      - ./data:/data
+
+volumes:
+  flink-data:

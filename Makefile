@@ -1,5 +1,11 @@
-.PHONY: install lint typecheck test cov check generate produce up demo down
+.PHONY: install lint typecheck test cov check test-flink generate up submit produce verify demo chaos status cancel logs down
 
+COMPOSE := docker compose
+RUN_DIR := /data/run
+POLICIES ?= 2000
+RATE ?= 500
+
+# --- dev ---
 install:
 	uv sync
 
@@ -18,19 +24,42 @@ cov:
 
 check: lint typecheck cov
 
-# --- synthetic data ---
-generate:  ## offline sample: data/sample/events.jsonl + labels.jsonl (ground truth)
-	uv run python -m generator --policies 2000 --seed 42
+test-flink:  ## real PyFlink pipeline on a local mini-cluster (JVM + Python 3.11)
+	uv run --python 3.11 --with apache-flink==1.20.1 --with "setuptools<81" pytest tests/integration
 
-produce:   ## stream to local Kafka (needs `make up`, phase 3)
-	uv run --extra kafka python -m generator --sink kafka --policies 2000 --rate 200
+generate:  ## offline sample: data/sample/{events,labels}.jsonl + summary.json
+	uv run python -m generator --policies $(POLICIES) --seed 42
 
-# --- infra (next phases) ---
+# --- local stack ---
 up:
-	docker compose up -d
+	$(COMPOSE) up -d --build --wait
 
-demo:
-	@echo "TODO: generator -> kafka -> flink -> delta (phase 2)"
+submit:
+	$(COMPOSE) exec -T jobmanager /opt/app/submit.sh
+
+produce:
+	$(COMPOSE) run --rm tools python -m generator --sink kafka \
+		--bootstrap-servers redpanda:9092 --schema-registry http://redpanda:8081 \
+		--policies $(POLICIES) --rate $(RATE) \
+		--labels-out $(RUN_DIR)/labels.jsonl --summary-out $(RUN_DIR)/summary.json
+
+verify:
+	$(COMPOSE) run --rm tools python -m tools.verify_run \
+		--labels $(RUN_DIR)/labels.jsonl --summary $(RUN_DIR)/summary.json
+
+demo: up submit produce verify
+
+chaos:  ## kill -9 the TaskManager mid-stream, then verify (fresh stack: make down up submit chaos)
+	./scripts/chaos.sh
+
+status:
+	$(COMPOSE) exec -T jobmanager flink list
+
+cancel:
+	$(COMPOSE) exec -T jobmanager bash -c 'flink list -r | grep -oE "[0-9a-f]{32}" | xargs -r -n1 flink cancel'
+
+logs:
+	$(COMPOSE) logs -f --tail=100 jobmanager taskmanager
 
 down:
-	docker compose down -v
+	$(COMPOSE) down -v
