@@ -1,0 +1,6 @@
+# Python dependencies bundled into the Managed Flink zip (site-packages/). PyFlink itself is
+# provided by the runtime (Flink 1.20, Python 3.11). Managed Flink does not pip-install at
+# start-up: wheels are resolved here for manylinux x86_64 / CPython 3.11.
+fastavro==1.14.0
+pyyaml==6.0.4
+boto3==1.44.23

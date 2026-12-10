@@ -1,4 +1,4 @@
-.PHONY: install lint typecheck test cov check test-flink test-spark generate up submit produce verify verify-metrics lake verify-lake dq dlq-replay sql demo chaos status cancel logs down
+.PHONY: install lint typecheck test cov check test-flink test-spark generate up submit produce verify verify-metrics lake verify-lake dq dlq-replay sql demo chaos status cancel logs down tf-check aws-package
 
 COMPOSE := docker compose
 RUN_DIR := /data/run
@@ -87,3 +87,18 @@ logs:
 
 down:  ## --profile tools: also remove the lake volume (stale Spark checkpoints vs a new Kafka)
 	$(COMPOSE) --profile tools down -v
+
+# --- AWS (infra/README.md) ---
+TF_DEV := infra/terraform/envs/dev
+
+tf-check:  ## fmt, validate, tflint (AWS ruleset), terraform test: no AWS account needed
+	terraform -chdir=infra/terraform fmt -check -recursive
+	terraform -chdir=$(TF_DEV) init -backend=false -input=false >/dev/null
+	terraform -chdir=$(TF_DEV) validate
+	cd infra/terraform && tflint --init --config "$$(pwd)/.tflint.hcl" \
+		&& tflint --recursive --config "$$(pwd)/.tflint.hcl"
+	terraform -chdir=$(TF_DEV) test
+
+aws-package:  ## dist/aws: Managed Flink zip, EMR Serverless zip + jar, checked against Terraform
+	infra/artifacts/package.sh
+

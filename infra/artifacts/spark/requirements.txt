@@ -1,0 +1,5 @@
+# Pure-Python packages zipped with spark_jobs (--py-files). Spark, Delta jars, Python come
+# from the EMR release (emr-spark-8.1.0). pyyaml's C extension cannot load from a zip and
+# falls back to the pure loader; delta-spark only provides the `delta` Python API here.
+pyyaml==6.0.4
+delta-spark==4.2.0

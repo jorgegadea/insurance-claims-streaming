@@ -10,7 +10,14 @@ htmlcov/
 *.tfstate
 *.tfstate.*
 .terraform/
-.terraform.lock.hcl
 checkpoints/
 spark-warehouse/
 data/
+
+# AWS build output (infra/artifacts/package.sh) and Maven builds
+dist/
+infra/artifacts/*/target/
+# Terraform
+crash.log
+terraform.tfvars
+*.tfplan
