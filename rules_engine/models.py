@@ -36,9 +36,12 @@ class Severity(IntEnum):
 
 
 class Decision(StrEnum):
-    ACCEPT = "accept"  # route to validated topic
-    FLAG = "flag"  # validated + alert topic (human review)
-    REJECT = "reject"  # alert topic, not propagated to Silver as valid
+    """Every valid event goes to the validated topic with its decision (nothing is lost).
+    FLAG and REJECT also raise an alert. Gold decides what to do with rejected claims."""
+
+    ACCEPT = "accept"
+    FLAG = "flag"  # + alert for human review
+    REJECT = "reject"  # + alert, high severity
 
 
 @dataclass(frozen=True, slots=True)
