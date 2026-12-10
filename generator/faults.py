@@ -48,6 +48,13 @@ class Emission:
     def event_id(self) -> str | None:
         return None if self.record is None else str(self.record["event_id"])
 
+    @property
+    def timestamp_ms(self) -> int:
+        """Kafka record timestamp (CreateTime). Contract: equals the business event_time, so the
+        Flink source can build per-partition watermarks without decoding the payload."""
+        t: datetime = self.record["event_time"] if self.record is not None else self.emit_time
+        return int(t.timestamp() * 1000)
+
 
 @dataclass(frozen=True, slots=True)
 class _Pending:
@@ -141,4 +148,9 @@ class FaultInjector:
         else:
             return
         rec["event_id"] = str(uuid.UUID(int=self.rng.getrandbits(128), version=4))
+        # A bad record produced *now*: its event_time (= Kafka timestamp) must be close to the
+        # emission time. A copy keeping a random date from elsewhere in the year is a
+        # future-dated record, which advances the per-partition watermark and makes the rest
+        # of that partition "late" (found by the e2e run, see ADR 0003).
+        rec["event_time"] = t
         push(t, str(rec["policy_id"]), rec, None, labels)

@@ -55,7 +55,9 @@ class JsonlSink(_ContextSink):
 
 
 class ProducerLike(Protocol):
-    def produce(self, topic: str, *, key: bytes, value: bytes, on_delivery: Any) -> None: ...
+    def produce(
+        self, topic: str, *, key: bytes, value: bytes, timestamp: int, on_delivery: Any
+    ) -> None: ...
     def poll(self, timeout: float) -> int: ...
     def flush(self, timeout: float) -> int: ...
 
@@ -124,6 +126,7 @@ class KafkaSink(_ContextSink):
                     self.topic,
                     key=emission.key.encode(),
                     value=value,
+                    timestamp=emission.timestamp_ms,
                     on_delivery=self._on_delivery,
                 )
                 break

@@ -18,12 +18,14 @@ REC = {"event_id": "e1", "event_type": "claim_opened", "event_time": T, "policy_
 class FakeProducer:
     def __init__(self, buffer_errors=0, fail=False):
         self.sent, self.buffer_errors, self.fail, self.polls = [], buffer_errors, fail, 0
+        self.timestamps = []
 
-    def produce(self, topic, *, key, value, on_delivery):
+    def produce(self, topic, *, key, value, timestamp, on_delivery):
         if self.buffer_errors:
             self.buffer_errors -= 1
             raise BufferError
         self.sent.append((topic, key, value))
+        self.timestamps.append(timestamp)
         on_delivery("boom" if self.fail else None, None)
 
     def poll(self, timeout):
@@ -52,6 +54,7 @@ def test_kafka_sink_keys_serializes_and_passes_raw_through():
     sink.close()
     assert prod.sent == [("t", b"P1", b"\x00avro:e1"), ("t", b"P2", b"\xffjunk")]
     assert sink.delivered == 2 and prod.polls >= 2  # retried after BufferError
+    assert prod.timestamps == [int(T.timestamp() * 1000)] * 2  # Kafka ts = event time
 
 
 def test_kafka_sink_raises_on_delivery_failure():
@@ -63,11 +66,14 @@ def test_kafka_sink_raises_on_delivery_failure():
 
 def test_cli_end_to_end(tmp_path):
     out, labels = tmp_path / "events.jsonl", tmp_path / "labels.jsonl"
+    summary_path = tmp_path / "summary.json"
     summary = main(["--policies", "300", "--seed", "3", "--out", str(out),
-                    "--labels-out", str(labels)])  # fmt: skip
+                    "--labels-out", str(labels), "--summary-out", str(summary_path)])  # fmt: skip
     assert len(out.read_text().splitlines()) == summary["emissions"]
     rows = [json.loads(x) for x in labels.read_text().splitlines()]
     assert rows and all(r["labels"] or r["expected_rules"] for r in rows)
     # emissions include duplicates: originals = total - duplicates
     assert summary["type:policy_created"] >= 300
     assert summary["fault:duplicate"] > 0
+    assert json.loads(summary_path.read_text()) == summary
+    assert all(r["policy_id"] for r in rows)

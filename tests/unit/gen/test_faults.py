@@ -82,3 +82,10 @@ def test_malformed_never_decodes_as_valid_event(emissions, schema):
             assert exc.value.reason == kind
     assert set(kinds) == {"corrupt_bytes", "json_payload", "negative_amount",
                           "payload_type_mismatch", "invalid_policy_period"}  # fmt: skip
+
+
+def test_no_record_is_future_dated(emissions):
+    """Kafka timestamp (= event_time) never ahead of emission: one future-dated record would
+    push the per-partition watermark forward and make its partition late."""
+    for e in emissions:
+        assert e.timestamp_ms <= int(e.emit_time.timestamp() * 1000), e.labels

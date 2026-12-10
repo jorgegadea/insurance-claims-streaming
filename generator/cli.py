@@ -30,6 +30,7 @@ def write_labels(emissions: Sequence[Emission], path: Path) -> None:
             row = {
                 "seq": e.seq,
                 "event_id": e.event_id,
+                "policy_id": e.key,
                 "event_type": e.record["event_type"] if e.record else None,
                 "labels": list(e.labels),
                 "expected_rules": list(e.expected_rules),
@@ -61,6 +62,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--sink", choices=["jsonl", "kafka"], default="jsonl")
     p.add_argument("--out", type=Path, default=Path("data/sample/events.jsonl"))
     p.add_argument("--labels-out", type=Path, default=Path("data/sample/labels.jsonl"))
+    p.add_argument("--summary-out", type=Path, default=Path("data/sample/summary.json"))
     p.add_argument("--bootstrap-servers", default="localhost:9092")
     p.add_argument("--schema-registry", default="http://localhost:8081")
     p.add_argument("--topic", default="insurance.events.raw")
@@ -97,5 +99,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, int]:
         sink.close()
     write_labels(emissions, a.labels_out)
     summary = summarize(emissions)
+    a.summary_out.parent.mkdir(parents=True, exist_ok=True)
+    a.summary_out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     logging.info("done: %s", json.dumps(summary))
     return summary

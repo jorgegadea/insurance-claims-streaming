@@ -27,7 +27,7 @@
     {
       "name": "event_time",
       "type": {"type": "long", "logicalType": "timestamp-millis"},
-      "doc": "Business event time (UTC). Watermarks are built on this, never on Kafka timestamps."
+      "doc": "Business event time (UTC). Producer contract: the Kafka record timestamp (CreateTime) equals this value; the Flink source builds per-partition watermarks from it (ADR 0003)."
     },
     {"name": "policy_id", "type": "string"},
     {
