@@ -1,0 +1,91 @@
+# Alert rules for the claims pipeline. Thresholds are demo-sized; see docs/runbook.md for
+# what each alert means and how to respond. (No Alertmanager in the local stack: alerts
+# are visible at http://localhost:9090/alerts. In AWS they would route to on-call.)
+groups:
+  - name: flink-job
+    rules:
+      - alert: ClaimsJobNotRunning
+        expr: (max(flink_jobmanager_numRunningJobs) or vector(0)) < 1
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: The Flink claims-rules job is not running
+          runbook: docs/runbook.md#claimsjobnotrunning
+
+      - alert: ClaimsJobRestarting
+        # max-min over the window, not increase(): no extrapolation when the series is young
+        expr: max_over_time(flink_jobmanager_job_numRestarts[10m]) - min_over_time(flink_jobmanager_job_numRestarts[10m]) > 0
+        labels: { severity: page }
+        annotations:
+          summary: The job restarted {{ $value | humanize }} times in 10m (restart loop?)
+          runbook: docs/runbook.md#claimsjobrestarting
+
+      - alert: CheckpointsFailing
+        # >= 2 new failures in 10m. One failure at job start is normal (the first checkpoint
+        # can trigger before every Python worker is up); increase() would extrapolate it to >1.
+        expr: |
+          max_over_time(flink_jobmanager_job_numberOfFailedCheckpoints[10m])
+            - min_over_time(flink_jobmanager_job_numberOfFailedCheckpoints[10m]) >= 2
+        labels: { severity: page }
+        annotations:
+          summary: Checkpoints failing; Kafka transactions are not being committed (outputs stall)
+          runbook: docs/runbook.md#checkpointsfailing
+
+      - alert: CheckpointsSlow
+        expr: max(flink_jobmanager_job_lastCheckpointDuration) > 60000
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: Last checkpoint took {{ $value | humanizeDuration }}; output latency grows with it
+          runbook: docs/runbook.md#checkpointsslow
+
+      - alert: BackpressureSustained
+        expr: max(flink_taskmanager_job_task_backPressuredTimeMsPerSecond) > 500
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: A task is backpressured >50% of the time
+          runbook: docs/runbook.md#backpressuresustained
+
+  - name: data-flow
+    rules:
+      - alert: ConsumerLagHigh
+        expr: sum(flink_taskmanager_job_task_operator_pendingRecords) > 50000
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $value | humanize }} records pending in insurance.events.raw"
+          runbook: docs/runbook.md#consumerlaghigh
+
+      - alert: DlqRateHigh
+        expr: |
+          sum(rate(flink_taskmanager_job_task_operator_dlq_stage_dlq_reason_dlq_records[5m]))
+            / clamp_min(sum(rate(flink_taskmanager_job_task_operator_parsed_records[5m])), 1)
+          > 0.01
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: More than 1% of incoming records go to the DLQ
+          runbook: docs/runbook.md#dlqratehigh
+
+      - alert: RuleHitRateAnomaly
+        expr: |
+          sum by (rule_id) (rate(flink_taskmanager_job_task_operator_rule_id_rule_hits[5m]))
+            > 3 * (sum by (rule_id) (rate(flink_taskmanager_job_task_operator_rule_id_rule_hits[1h] offset 5m)) or vector(0))
+          and sum by (rule_id) (rate(flink_taskmanager_job_task_operator_rule_id_rule_hits[5m])) > 0.05
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: Rule {{ $labels.rule_id }} fires 3x its baseline (rule bug or data change?)
+          runbook: docs/runbook.md#rulehitrateanomaly
+
+      - alert: LateEventsHigh
+        expr: |
+          (sum(rate(flink_taskmanager_job_task_operator_late_events_total[10m])) or vector(0))
+            / clamp_min(sum(rate(flink_taskmanager_job_task_operator_decisions_total[10m])), 1)
+          > 0.05
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: More than 5% of events arrive behind the watermark
+          runbook: docs/runbook.md#lateeventshigh

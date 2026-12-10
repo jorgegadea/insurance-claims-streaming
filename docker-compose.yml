@@ -16,6 +16,8 @@ x-flink-properties: &flink-properties
     restart-strategy.type: fixed-delay
     restart-strategy.fixed-delay.attempts: 10
     restart-strategy.fixed-delay.delay: 10 s
+    metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
+    metrics.reporter.prom.port: 9249
 
 services:
   redpanda:
@@ -101,6 +103,33 @@ services:
       <<: *flink-properties
     volumes:
       - flink-data:/flink-data
+
+  prometheus:
+    image: prom/prometheus:v3.7.3
+    depends_on:
+      jobmanager: { condition: service_healthy }
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    volumes:
+      - ./observability/prometheus:/etc/prometheus:ro
+    ports:
+      - "9090:9090"     # Prometheus (targets, alerts)
+
+  grafana:
+    image: grafana/grafana:12.3.0
+    depends_on: [prometheus]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/pipeline.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"     # Grafana (anonymous read-only; admin/admin to edit)
 
   # lake jobs: `docker compose run --rm spark python -m spark_jobs {all,check,sql}`
   spark:
