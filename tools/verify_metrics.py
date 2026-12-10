@@ -88,6 +88,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     want = Counter(DLQ_REASON[r["labels"][-1].rsplit(":", 1)[-1]] for r in malformed)
     dlq = {k: v for k, v in dlq.items() if v}
     check(dlq == dict(want), f"dlq_records by reason {dlq} = ground truth {dict(want)}")
+    dlq_total = scalar(a.prometheus, f"sum({M}dlq_records_total)")  # what CloudWatch alarms on
+    check(
+        dlq_total == sum(want.values()),
+        f"dlq_records_total {dlq_total:.0f} = sum by reason {sum(want.values())}",
+    )
 
     decided = scalar(a.prometheus, f"sum({M}decisions_total)")
     check(

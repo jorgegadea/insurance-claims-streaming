@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from flink_jobs.core.decoder import ConfluentAvroDecoder
+from flink_jobs.core.decoder import AvroDecoder
 from rules_engine.mapping import event_from_record
 from rules_engine.models import InsuranceEvent
 
@@ -33,7 +33,7 @@ class Envelope:
         return (self.event_time_ms, 1 if self.event.event_type.is_claim else 0, self.event.event_id)
 
 
-def parse(raw: bytes | None, decoder: ConfluentAvroDecoder, source: SourcePosition) -> Envelope:
+def parse(raw: bytes | None, decoder: AvroDecoder, source: SourcePosition) -> Envelope:
     """Raises DecodeError (structure) or InvalidEventError (semantics); both go to the DLQ."""
     record = decoder.decode(raw)
     return Envelope(record=record, event=event_from_record(record), source=source)

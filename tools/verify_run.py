@@ -24,6 +24,8 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
+from clients.kafka import KafkaSettings
+
 TOPICS = {
     "validated": "insurance.events.validated",
     "alerts": "insurance.alerts",
@@ -43,17 +45,16 @@ MAX_PENDING = 50
 
 
 def consume(
-    bootstrap: str, expected_valid: int, timeout_s: float, idle_s: float
+    kafka: KafkaSettings, expected_valid: int, timeout_s: float, idle_s: float
 ) -> dict[str, list[dict[str, Any]]]:
     from confluent_kafka import Consumer
 
-    c = Consumer({
-        "bootstrap.servers": bootstrap,
+    c = Consumer(kafka.librdkafka({
         "group.id": f"verify-{uuid.uuid4()}",
         "auto.offset.reset": "earliest",
         "enable.auto.commit": False,
         "isolation.level": "read_committed",
-    })  # fmt: skip
+    }))  # fmt: skip
     by_topic = {t: k for k, t in TOPICS.items()}
     c.subscribe(list(TOPICS.values()))
     out: dict[str, list[dict[str, Any]]] = {k: [] for k in TOPICS}
@@ -129,7 +130,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--bootstrap-servers", default="redpanda:9092")
+    p.add_argument("--bootstrap-servers", default=None, help="default: $KAFKA_BOOTSTRAP")
     p.add_argument("--labels", type=Path, required=True)
     p.add_argument("--summary", type=Path, required=True)
     p.add_argument("--timeout", type=float, default=240)
@@ -140,7 +141,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     summary = json.loads(a.summary.read_text(encoding="utf-8"))
     faults = Counter(summary)
     expected_valid = summary["emissions"] - faults["fault:duplicate"] - faults["fault:malformed"]
-    out = consume(a.bootstrap_servers, expected_valid, a.timeout, a.idle)
+    kafka = KafkaSettings.from_env("redpanda:9092").with_bootstrap(a.bootstrap_servers)
+    out = consume(kafka, expected_valid, a.timeout, a.idle)
 
     lines, failures = check(out, labels, summary)
     print("\n".join(["== pipeline vs ground truth ==", *lines]))

@@ -99,6 +99,32 @@ def test_shipped_suite_loads():
     checks = load_suite(DEFAULT_SUITE)
     assert len(checks) >= 25
     assert {c.table for c in checks} >= {"silver_events", "silver_claims", "gold_fact_claim"}
+    assert [c.name for c in load_suite()] == [c.name for c in checks]  # packaged default
+
+
+def test_suite_loads_from_a_zip(tmp_path):
+    """EMR ships spark_jobs as a --py-files zip: the default suite must not need a real path."""
+    import subprocess
+    import sys
+    import zipfile
+    from pathlib import Path
+
+    root = Path(__file__).parents[2]
+    archive = tmp_path / "spark_jobs.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        for f in (root / "spark_jobs").rglob("*"):
+            if f.is_file() and "__pycache__" not in f.parts:
+                z.write(f, f.relative_to(root))
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]);"
+        "from spark_jobs.quality import load_suite; import spark_jobs.quality as q;"
+        "assert '.zip' in q.__file__, q.__file__; print(len(load_suite()))"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code, str(archive)], capture_output=True, text=True, cwd=tmp_path
+    )
+    assert out.returncode == 0, out.stderr
+    assert int(out.stdout) >= 25
 
 
 def test_results_are_appended_to_delta(spark, views, tmp_path):

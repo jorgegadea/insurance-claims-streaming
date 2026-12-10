@@ -21,4 +21,5 @@ COPY docker/spark/jars.txt docker/spark/fetch_jars.py /tmp/
 RUN python /tmp/fetch_jars.py /tmp/jars.txt && chmod -R a+rX /opt/python /opt/venv
 
 WORKDIR /opt/app
+COPY clients ./clients
 COPY spark_jobs ./spark_jobs

@@ -69,12 +69,14 @@ def test_reason_codes_are_catalogued():
     """Metrics pre-register one counter per code: an uncatalogued code would land in 'other'."""
     import inspect
 
+    import clients.wire as wire
     import flink_jobs.core.decoder as dec
     import rules_engine.mapping as mp
     from flink_jobs.core.decoder import DECODE_REASONS
     from rules_engine.mapping import VALIDATION_REASONS
 
-    for module, catalog in ((dec, DECODE_REASONS), (mp, VALIDATION_REASONS)):
-        src = inspect.getsource(module)
+    for modules, catalog in (((dec, wire), DECODE_REASONS), ((mp,), VALIDATION_REASONS)):
+        src = "".join(inspect.getsource(m) for m in modules)
         used = set(re.findall(r'(?:DecodeError|InvalidEventError)\("([a-z_]+)"', src))
-        assert used == set(catalog), (module.__name__, used ^ set(catalog))
+        used |= set(re.findall(r'^\s+reason = "([a-z_]+)"', src, re.M))  # WireFormat.reason
+        assert used == set(catalog), ([m.__name__ for m in modules], used ^ set(catalog))

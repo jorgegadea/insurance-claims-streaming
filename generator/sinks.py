@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
 from collections.abc import Callable
@@ -10,6 +11,10 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Protocol, Self
 
+from clients.kafka import KafkaSettings
+from clients.registry import RegistrySettings
+from clients.schema import SUBJECT_SUFFIX
+from clients.wire import SchemaId, WireFormat
 from generator.faults import Emission
 from generator.serde import SCHEMA_PATH, json_default, load_schema_str
 
@@ -54,6 +59,21 @@ class JsonlSink(_ContextSink):
         self._fh.close()
 
 
+def avro_serializer(schema_str: str, schema_id: SchemaId,
+                    wire: WireFormat) -> Callable[[dict[str, Any], str], bytes]:  # fmt: skip
+    """Avro binary body framed with the registry's wire format (Confluent or Glue)."""
+    from fastavro import parse_schema, schemaless_writer
+
+    parsed = parse_schema(json.loads(schema_str))
+
+    def serialize(record: dict[str, Any], _topic: str) -> bytes:
+        buf = io.BytesIO()
+        schemaless_writer(buf, parsed, record)
+        return wire.frame(schema_id, buf.getvalue())
+
+    return serialize
+
+
 class ProducerLike(Protocol):
     def produce(
         self, topic: str, *, key: bytes, value: bytes, timestamp: int, on_delivery: Any
@@ -81,38 +101,33 @@ class KafkaSink(_ContextSink):
     def from_config(
         cls,
         topic: str,
-        bootstrap_servers: str,
-        schema_registry_url: str,
+        kafka: KafkaSettings,
+        registry: RegistrySettings,
         schema_path: Path = SCHEMA_PATH,
         auto_register: bool = True,
+        producer: ProducerLike | None = None,
+        glue_client: Any = None,
     ) -> KafkaSink:
-        from confluent_kafka import Producer
-        from confluent_kafka.schema_registry import SchemaRegistryClient
-        from confluent_kafka.schema_registry.avro import AvroSerializer
-        from confluent_kafka.serialization import MessageField, SerializationContext
+        """Local: Redpanda + Confluent framing. AWS: MSK IAM + Glue framing. Same code."""
+        reg = registry.build(glue_client)
+        schema_str = load_schema_str(schema_path)
+        # Local demo registers on first use. On AWS the schema is created by Terraform
+        # (compatibility enforced by the registry) and producers only look it up.
+        schema_id = reg.id_for(f"{topic}{SUBJECT_SUFFIX}", schema_str, auto_register)
+        if producer is None:  # pragma: no cover - real client
+            from confluent_kafka import Producer
 
-        serializer = AvroSerializer(
-            SchemaRegistryClient({"url": schema_registry_url}),
-            load_schema_str(schema_path),
-            # Local demo only. In prod: auto.register=false, schemas registered by CI after a
-            # compatibility check, producers use the latest registered version.
-            conf={"auto.register.schemas": auto_register},
-        )
-        producer = Producer(
-            {
-                "bootstrap.servers": bootstrap_servers,
-                "enable.idempotence": True,  # no broker-level dups/reordering on retries
-                "acks": "all",
-                "linger.ms": 20,
-                "compression.type": "zstd",
-            }
-        )
-
-        def serialize(record: dict[str, Any], topic: str) -> bytes:
-            out: bytes = serializer(record, SerializationContext(topic, MessageField.VALUE))
-            return out
-
-        return cls(topic, producer, serialize)
+            producer = Producer(
+                kafka.librdkafka(
+                    conf={
+                        "enable.idempotence": True,  # no broker dups/reordering on retries
+                        "acks": "all",
+                        "linger.ms": 20,
+                        "compression.type": "zstd",
+                    }
+                )
+            )
+        return cls(topic, producer, avro_serializer(schema_str, schema_id, reg.wire))
 
     def send(self, emission: Emission) -> None:
         if emission.raw is not None:

@@ -12,7 +12,7 @@ processing-time interval for continuous mode. Same code, same checkpoints.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from pyspark.sql import DataFrame, SparkSession
@@ -30,15 +30,19 @@ def _trigger(writer: DataStreamWriter, interval: str | None) -> DataStreamWriter
 
 
 def bronze_query(spark: SparkSession, lake: Lake, bootstrap: str, name: str, topic: str,
-                 interval: str | None) -> StreamingQuery:  # fmt: skip
-    raw = (
+                 interval: str | None,
+                 kafka_properties: Mapping[str, str] | None = None) -> StreamingQuery:  # fmt: skip
+    """`kafka_properties`: client auth etc. (MSK IAM on EMR), passed as kafka.<key>."""
+    reader = (
         spark.readStream.format("kafka")
         .option("kafka.bootstrap.servers", bootstrap)
         .option("subscribe", topic)
         .option("startingOffsets", "earliest")
         .option("kafka.isolation.level", "read_committed")
-        .load()
     )
+    for key, value in (kafka_properties or {}).items():
+        reader = reader.option(f"kafka.{key}", value)
+    raw = reader.load()
     bronze = raw.select(
         F.col("key").cast("string").alias("kafka_key"),
         F.col("value").cast("string").alias("value"),

@@ -32,6 +32,7 @@ RUN mkdir -p /flink-data && chown -R flink:flink /flink-data
 
 WORKDIR /opt/app
 COPY schemas ./schemas
+COPY clients ./clients
 COPY rules_engine ./rules_engine
 COPY generator ./generator
 COPY flink_jobs ./flink_jobs

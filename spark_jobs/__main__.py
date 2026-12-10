@@ -1,8 +1,10 @@
-"""python -m spark_jobs {bronze,silver,gold,all,check,sql} [options]
+"""python -m spark_jobs {bronze,silver,gold,all,check,dq,sql}[,...] [options]
 
 all      bronze (Kafka -> Delta) -> silver (MERGE) -> gold (rebuild), availableNow
 check    layer consistency + idempotency replay + ground truth
+dq       data quality suite (config/quality.yaml), results appended to quality/results
 sql      run a query; every table is registered as a view (bronze_*, silver_*, gold_*)
+all,dq   commands chain in one Spark session (the EMR Serverless job run)
 --interval 30s on bronze/silver = continuous micro-batches instead of availableNow
 """
 
@@ -17,9 +19,10 @@ from pathlib import Path
 from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession
 
+from clients.kafka import AUTH_MODES, java_properties, parse_kv
 from spark_jobs.check import run_checks
 from spark_jobs.gold import build_gold
-from spark_jobs.quality import DEFAULT_SUITE, load_suite, report, run_suite, store_results
+from spark_jobs.quality import load_suite, report, run_suite, store_results
 from spark_jobs.session import Lake, build_spark
 from spark_jobs.silver import parse_dlq
 from spark_jobs.streams import await_all, bronze_query, silver_queries
@@ -29,31 +32,54 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="spark_jobs", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("command", choices=["bronze", "silver", "gold", "all", "check", "dq", "sql"])
+    p.add_argument("command", type=_commands, help=f"one of {COMMANDS}; chain with commas: all,dq")
     p.add_argument("query", nargs="?", help="SQL for the `sql` command")
     p.add_argument("--lake", default=os.environ.get("LAKE_ROOT", "/lake"))
     p.add_argument(
         "--bootstrap-servers", default=os.environ.get("KAFKA_BOOTSTRAP", "redpanda:9092")
     )
+    p.add_argument(
+        "--kafka-auth", choices=AUTH_MODES, default=os.environ.get("KAFKA_AUTH", "plaintext")
+    )
+    p.add_argument("--kafka-property", action="append", default=[], metavar="K=V")
     p.add_argument("--interval", default=None, help="e.g. 30s; default: availableNow")
     p.add_argument("--labels", type=Path, default=None, help="ground truth for `check`")
     p.add_argument("--limit", type=int, default=50)
-    p.add_argument("--suite", type=Path, default=DEFAULT_SUITE, help="data quality suite")
+    p.add_argument(
+        "--suite", type=Path, default=None, help="data quality suite (default: packaged)"
+    )
     a = p.parse_args(argv)
 
     lake = Lake(a.lake)
-    spark = build_spark(f"insurance-claims-{a.command}")
+    commands: list[str] = a.command
+    spark = build_spark(f"insurance-claims-{'-'.join(commands)}")
     try:
-        return _run(spark, lake, a)
+        for command in commands:  # one session for the chain (EMR: one job run)
+            rc = _run(spark, lake, argparse.Namespace(**{**vars(a), "command": command}))
+            if rc:
+                return rc
+        return 0
     finally:
         spark.stop()
 
 
+COMMANDS = ("bronze", "silver", "gold", "all", "check", "dq", "sql")
+
+
+def _commands(value: str) -> list[str]:
+    commands = [c.strip() for c in value.split(",") if c.strip()]
+    bad = [c for c in commands if c not in COMMANDS]
+    if not commands or bad:
+        raise argparse.ArgumentTypeError(f"invalid command(s) {bad or value!r}; use {COMMANDS}")
+    return commands
+
+
 def _run(spark: SparkSession, lake: Lake, a: argparse.Namespace) -> int:
+    kafka = java_properties(a.kafka_auth, parse_kv(a.kafka_property))
     if a.command in ("bronze", "all"):
         await_all(
             [
-                bronze_query(spark, lake, a.bootstrap_servers, name, topic, a.interval)
+                bronze_query(spark, lake, a.bootstrap_servers, name, topic, a.interval, kafka)
                 for name, topic in Lake.BRONZE_TOPICS.items()
             ]
         )

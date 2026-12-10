@@ -34,11 +34,15 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from clients.kafka import KafkaSettings
+from clients.registry import RegistrySettings
+from clients.wire import WIRE_FORMATS
 from rules_engine.mapping import VALIDATION_REASONS, InvalidEventError, event_from_record
 
 ACTIONS = ("repair", "retry", "review", "drop")
 _POLICY_DECIMALS = ("coverage_limit", "annual_premium")
 _POLICY_DATES = ("start_date", "end_date")
+_FOREIGN_HEADER = frozenset(w.reason for w in WIRE_FORMATS.values())  # not our framing
 
 
 @dataclass
@@ -89,7 +93,7 @@ def classify(dlq: dict[str, Any]) -> Plan:
         return Plan("review", reason, dlq, note="semantic error: needs a business decision")
     if reason == "unknown_schema_id" and raw is not None:
         return Plan("retry", reason, dlq, raw=raw, note="schema may be registered now")
-    if reason == "not_confluent_avro" and raw is not None:
+    if reason in _FOREIGN_HEADER and raw is not None:
         try:
             obj = json.loads(raw)
             record = json_to_record(obj)
@@ -104,12 +108,12 @@ def plan_all(dlq_records: Iterable[dict[str, Any]]) -> Report:
     return Report([classify(d) for d in dlq_records])
 
 
-def consume_dlq(bootstrap: str, topic: str, idle_s: float = 5.0) -> list[dict[str, Any]]:
+def consume_dlq(kafka: KafkaSettings, topic: str, idle_s: float = 5.0) -> list[dict[str, Any]]:
     from confluent_kafka import Consumer
 
-    c = Consumer({"bootstrap.servers": bootstrap, "group.id": f"dlq-replay-{uuid.uuid4()}",
+    c = Consumer(kafka.librdkafka({"group.id": f"dlq-replay-{uuid.uuid4()}",
                   "auto.offset.reset": "earliest", "enable.auto.commit": False,
-                  "isolation.level": "read_committed"})  # fmt: skip
+                  "isolation.level": "read_committed"}))  # fmt: skip
     c.subscribe([topic])
     out, last = [], time.monotonic()
     try:
@@ -125,11 +129,11 @@ def consume_dlq(bootstrap: str, topic: str, idle_s: float = 5.0) -> list[dict[st
     return out
 
 
-def apply(report: Report, bootstrap: str, registry: str, topic: str) -> int:
+def apply(report: Report, kafka: KafkaSettings, registry: RegistrySettings, topic: str) -> int:
     from generator.faults import Emission
     from generator.sinks import KafkaSink
 
-    sink = KafkaSink.from_config(topic, bootstrap, registry, auto_register=False)
+    sink = KafkaSink.from_config(topic, kafka, registry, auto_register=False)
     sent = 0
     for p in report.plans:
         key = str(p.dlq.get("key") or "")
@@ -164,15 +168,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("--bootstrap-servers", default="redpanda:9092")
-    ap.add_argument("--schema-registry", default="http://redpanda:8081")
+    ap.add_argument("--bootstrap-servers", default=None, help="default: $KAFKA_BOOTSTRAP")
+    ap.add_argument("--schema-registry", default=None, help="default: $SCHEMA_REGISTRY_URL")
     ap.add_argument("--dlq-topic", default="insurance.events.dlq")
     ap.add_argument("--raw-topic", default="insurance.events.raw")
     ap.add_argument("--apply", action="store_true", help="re-produce repair/retry records")
     ap.add_argument("--export", type=Path, default=None, help="dir for review/drop JSONL")
     a = ap.parse_args(argv)
+    kafka = KafkaSettings.from_env("redpanda:9092").with_bootstrap(a.bootstrap_servers)
+    registry = RegistrySettings.from_env("http://redpanda:8081").with_url(a.schema_registry)
 
-    report = plan_all(consume_dlq(a.bootstrap_servers, a.dlq_topic))
+    report = plan_all(consume_dlq(kafka, a.dlq_topic))
     print(f"== DLQ triage: {len(report.plans)} records ==")
     for (action, reason), n in sorted(report.counts().items()):
         print(f"  {action:<7} {reason:<28} {n}")
@@ -180,7 +186,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"exported: {export(report, a.export)} -> {a.export}")
     replayable = sum(p.action in ("repair", "retry") for p in report.plans)
     if a.apply:
-        print(f"replayed {apply(report, a.bootstrap_servers, a.schema_registry, a.raw_topic)} "
+        print(f"replayed {apply(report, kafka, registry, a.raw_topic)} "
               f"records to {a.raw_topic}")  # fmt: skip
     else:
         print(f"dry run: {replayable} records would be replayed (use --apply)")

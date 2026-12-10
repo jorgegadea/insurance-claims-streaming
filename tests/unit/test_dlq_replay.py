@@ -89,3 +89,15 @@ def test_export_writes_review_and_drop(tmp_path, dlq_and_labels):
     assert written == {"review": counts["review"], "drop": counts["drop"]}
     first = json.loads((tmp_path / "review.jsonl").read_text().splitlines()[0])
     assert first["triage_note"] and base64.b64decode(first["raw_b64"])
+
+
+def test_glue_framing_errors_are_triaged_like_confluent_ones():
+    """Same misconfigured-producer bytes, either deployment: same action."""
+    raw = json.dumps({"event_id": "x"}).encode()
+    pos = SourcePosition("P1", 0, 1)
+    plans = [
+        classify(dlq_payload(raw, pos, "deserialize", reason, ""))
+        for reason in ("not_confluent_avro", "not_glue_avro")
+    ]
+    assert plans[0].action == plans[1].action
+    assert plans[0].note == plans[1].note

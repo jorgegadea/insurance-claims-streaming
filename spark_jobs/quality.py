@@ -10,6 +10,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -71,8 +72,16 @@ def _render(spec: dict[str, Any]) -> tuple[str, str]:
     raise QualityConfigError(f"unknown check type {kind!r}")
 
 
-def load_suite(path: str | Path = DEFAULT_SUITE) -> list[Check]:
-    config = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+def _suite_text(path: str | Path | None) -> str:
+    if path is not None:
+        return Path(path).read_text(encoding="utf-8")
+    # packaged suite via importlib.resources: also works from a zip (--py-files on EMR)
+    return resources.files("spark_jobs").joinpath("config", "quality.yaml").read_text("utf-8")
+
+
+def load_suite(path: str | Path | None = None) -> list[Check]:
+    """`path` None = the suite shipped with the package (config/quality.yaml)."""
+    config = yaml.safe_load(_suite_text(path)) or {}
     if config.get("version") != 1:
         raise QualityConfigError(f"unsupported quality suite version {config.get('version')!r}")
     checks, seen = [], set()

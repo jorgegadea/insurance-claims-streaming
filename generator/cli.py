@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import time
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 
+from clients.kafka import KafkaSettings
+from clients.registry import RegistrySettings
 from generator.config import GeneratorConfig
 from generator.faults import Emission, FaultInjector
 from generator.scenario import ScenarioBuilder
@@ -63,8 +66,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--out", type=Path, default=Path("data/sample/events.jsonl"))
     p.add_argument("--labels-out", type=Path, default=Path("data/sample/labels.jsonl"))
     p.add_argument("--summary-out", type=Path, default=Path("data/sample/summary.json"))
-    p.add_argument("--bootstrap-servers", default="localhost:9092")
-    p.add_argument("--schema-registry", default="http://localhost:8081")
+    p.add_argument("--bootstrap-servers", default=None, help="default: $KAFKA_BOOTSTRAP")
+    p.add_argument("--schema-registry", default=None, help="default: $SCHEMA_REGISTRY_URL")
+    p.add_argument(
+        "--auto-register",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("SCHEMA_AUTO_REGISTER", "true") != "false",
+        help="register the schema on first use (local); AWS: schema owned by Terraform",
+    )
     p.add_argument("--topic", default="insurance.events.raw")
     p.add_argument("--rate", type=float, default=0, help="events/s, 0 = as fast as possible")
     return p.parse_args(argv)
@@ -85,7 +94,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, int]:
     )
     emissions = build_emissions(cfg)
     sink: Sink = (
-        KafkaSink.from_config(a.topic, a.bootstrap_servers, a.schema_registry)
+        KafkaSink.from_config(
+            a.topic,
+            KafkaSettings.from_env().with_bootstrap(a.bootstrap_servers),
+            RegistrySettings.from_env().with_url(a.schema_registry),
+            auto_register=a.auto_register,
+        )
         if a.sink == "kafka"
         else JsonlSink(a.out)
     )

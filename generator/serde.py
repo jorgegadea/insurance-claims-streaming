@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
-SCHEMA_PATH = Path(__file__).parents[1] / "schemas" / "insurance_event.v1.avsc"
+from clients.schema import SCHEMA_PATH, load_schema_str
+
+__all__ = ["SCHEMA_PATH", "json_default", "load_schema_str"]
 
 
 def json_default(obj: Any) -> str:
@@ -15,7 +16,3 @@ def json_default(obj: Any) -> str:
     if isinstance(obj, datetime | date):
         return obj.isoformat()
     raise TypeError(f"not JSON serializable: {type(obj).__name__}")
-
-
-def load_schema_str(path: Path = SCHEMA_PATH) -> str:
-    return path.read_text(encoding="utf-8")

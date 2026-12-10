@@ -1,6 +1,6 @@
 """SparkSession + lake layout.
 
-Spark 4.1 / Delta 4.2: the line Amazon EMR 8.2 (LTS) ships (ADR 0004).
+Spark 4.1.1 / Delta 4.2.0: exactly what Amazon EMR emr-spark-8.1.0 ships (ADR 0004, 0006).
 """
 
 from __future__ import annotations
@@ -9,13 +9,13 @@ import os
 from dataclasses import dataclass
 from typing import ClassVar
 
+from pyspark import SparkConf
 from pyspark.sql import SparkSession
 
 
 def build_spark(app: str, master: str | None = None) -> SparkSession:
     builder = (
         SparkSession.builder.appName(app)
-        .master(master or os.environ.get("SPARK_MASTER", "local[2]"))
         .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
         .config(
             "spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog"
@@ -24,6 +24,12 @@ def build_spark(app: str, master: str | None = None) -> SparkSession:
         .config("spark.sql.shuffle.partitions", os.environ.get("SPARK_SHUFFLE_PARTITIONS", "4"))
         .config("spark.ui.showConsoleProgress", "false")
     )
+    # spark-submit (EMR) sets the master; a plain `python -m spark_jobs` (dev, image) does not
+    master = master or os.environ.get("SPARK_MASTER")
+    if master is None and not SparkConf().contains("spark.master"):
+        master = "local[2]"
+    if master is not None:
+        builder = builder.master(master)
     if os.environ.get("SPARK_JARS_PREINSTALLED") != "1":
         # dev/tests: resolve Delta from Maven via the pip package (the Docker image bakes jars)
         from delta import configure_spark_with_delta_pip

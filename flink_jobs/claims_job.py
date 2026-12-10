@@ -42,14 +42,12 @@ from pyflink.datastream.connectors.kafka import KafkaRecordSerializationSchema, 
 from pyflink.datastream.state import StateTtlConfig, ValueStateDescriptor
 from pyflink.table import StreamTableEnvironment
 
-from flink_jobs.core.decoder import (
-    DECODE_REASONS,
-    ConfluentAvroDecoder,
-    DecodeError,
-    http_schema_fetcher,
-)
+from clients.kafka import AUTH_MODES, java_properties, parse_kv
+from clients.registry import RegistrySettings
+from flink_jobs.core.decoder import DECODE_REASONS, AvroDecoder, DecodeError
 from flink_jobs.core.envelope import Envelope, SourcePosition, parse
 from flink_jobs.core.processor import Kind, Output, PolicyProcessor
+from flink_jobs.core.runtime_config import msf_argv, sql_kafka_properties
 from flink_jobs.core.serialize import dlq_payload, to_json
 from flink_jobs.core.state import PolicyState
 from rules_engine.engine import RulesEngine
@@ -70,18 +68,28 @@ RAW_ROW_TYPE = Types.ROW_NAMED(
     [Types.STRING(), Types.PRIMITIVE_ARRAY(Types.BYTE()), Types.INT(), Types.LONG()],
 )
 
-DecoderFactory = Callable[[], ConfluentAvroDecoder]
+DecoderFactory = Callable[[], AvroDecoder]
+
+
+def metric_group(runtime_context: RuntimeContext, scope: str | None) -> Any:
+    """Root group for our metrics. On Managed Flink only metrics under the `KinesisAnalytics`
+    group reach CloudWatch (its key/value subgroups become dimensions); locally the plain
+    group keeps the Prometheus names the dashboards and alerts use."""
+    group = runtime_context.get_metrics_group()
+    return group.add_group(scope) if scope else group
 
 
 # --------------------------------------------------------------------------- functions
 class Parse(ProcessFunction):  # type: ignore[misc]
-    def __init__(self, decoder_factory: DecoderFactory) -> None:
+    def __init__(self, decoder_factory: DecoderFactory, metrics_scope: str | None = None) -> None:
         self._factory = decoder_factory
+        self._scope = metrics_scope
 
     def open(self, runtime_context: RuntimeContext) -> None:
         self._decoder = self._factory()
-        metrics = runtime_context.get_metrics_group()
+        metrics = metric_group(runtime_context, self._scope)
         self._ok = metrics.counter("parsed_records")
+        self._dlq_total = metrics.counter("dlq_records_total")  # unlabelled: CloudWatch alarm
         # one series per (stage, reason): a spike in one code points at one producer bug.
         # Note: PyFlink exports a Python counter only after its first inc(), so dashboards
         # and alert rules use `or vector(0)` rather than relying on zero-valued series.
@@ -97,6 +105,7 @@ class Parse(ProcessFunction):  # type: ignore[misc]
         }
 
     def _dlq_inc(self, stage: str, reason: str) -> None:
+        self._dlq_total.inc()
         self._dlq.get((stage, reason), self._dlq[(stage, "other")]).inc()
 
     def process_element(self, row: Any, ctx: ProcessFunction.Context) -> Iterable[Any]:
@@ -128,8 +137,9 @@ class Dedup(KeyedProcessFunction):  # type: ignore[misc]
     """Keyed by event_id. TTL is processing time: it bounds state, it is not a business window.
     Must exceed the longest resend/replay delay we accept (generator replays up to 48h)."""
 
-    def __init__(self, ttl_hours: int) -> None:
+    def __init__(self, ttl_hours: int, metrics_scope: str | None = None) -> None:
         self._ttl_hours = ttl_hours
+        self._scope = metrics_scope
 
     def open(self, runtime_context: RuntimeContext) -> None:
         ttl = (
@@ -141,7 +151,7 @@ class Dedup(KeyedProcessFunction):  # type: ignore[misc]
         desc = ValueStateDescriptor("seen", Types.BOOLEAN())
         desc.enable_time_to_live(ttl)
         self._seen = runtime_context.get_state(desc)
-        self._dups = runtime_context.get_metrics_group().counter("duplicates_dropped")
+        self._dups = metric_group(runtime_context, self._scope).counter("duplicates_dropped")
 
     def process_element(self, env: Envelope, ctx: KeyedProcessFunction.Context) -> Iterable[Any]:
         if self._seen.value():
@@ -203,11 +213,13 @@ class MetricsTap(MapFunction):  # type: ignore[misc]
     alert. Exported series appear after their first increment (PyFlink behaviour).
     """
 
-    def __init__(self, metric: str, label: str, field: str, labels: Sequence[str]) -> None:
+    def __init__(self, metric: str, label: str, field: str, labels: Sequence[str],
+                 metrics_scope: str | None = None) -> None:  # fmt: skip
         self._metric, self._label, self._field, self._labels = metric, label, field, labels
+        self._scope = metrics_scope
 
     def open(self, runtime_context: RuntimeContext) -> None:
-        group = runtime_context.get_metrics_group()
+        group = metric_group(runtime_context, self._scope)
         self._total = group.counter(f"{self._metric}_total")
         self._by = {
             v: group.add_group(self._label, v).counter(self._metric)
@@ -260,6 +272,7 @@ def build_pipeline(
     rules_path: str = str(DEFAULT_CONFIG),
     assign_watermarks: WatermarkStrategy | None = None,
     dedup_ttl_hours: int = 7 * 24,
+    metrics_scope: str | None = None,
 ) -> Outputs:
     """Source/sink agnostic: production wires Kafka, tests wire from_collection.
 
@@ -267,13 +280,13 @@ def build_pipeline(
     without them (from_collection in tests) passes `assign_watermarks` to derive them from
     the payload event_time after parsing.
     """
-    parsed = raw.process(Parse(decoder_factory)).name("parse").uid("parse")
+    parsed = raw.process(Parse(decoder_factory, metrics_scope)).name("parse").uid("parse")
     events = parsed
     if assign_watermarks is not None:
         events = parsed.assign_timestamps_and_watermarks(assign_watermarks).name("watermarks")
     deduped = (
         events.key_by(lambda e: e.event.event_id, key_type=Types.STRING())
-        .process(Dedup(dedup_ttl_hours))
+        .process(Dedup(dedup_ttl_hours, metrics_scope))
         .name("dedup")
         .uid("dedup")
     )
@@ -285,13 +298,14 @@ def build_pipeline(
     )
     rule_ids = [r.rule_id for r in load_rules(rules_path)]
     decisions = [d.value for d in Decision]
+    sc = metrics_scope
     return Outputs(
         validated=_tap(evaluated, "metrics-decisions",
-                       MetricsTap("decisions", "decision", "decision", decisions)),
+                       MetricsTap("decisions", "decision", "decision", decisions, sc)),
         alerts=_tap(evaluated.get_side_output(ALERTS_TAG), "metrics-rule-hits",
-                    MetricsTap("rule_hits", "rule_id", "failed_rules", rule_ids)),
+                    MetricsTap("rule_hits", "rule_id", "failed_rules", rule_ids, sc)),
         late=_tap(evaluated.get_side_output(LATE_TAG), "metrics-late",
-                  MetricsTap("late_events", "event_type", "event_type", [])),
+                  MetricsTap("late_events", "event_type", "event_type", [], sc)),
         dlq=parsed.get_side_output(DLQ_TAG),
     )  # fmt: skip
 
@@ -327,7 +341,7 @@ def kafka_source(env: StreamExecutionEnvironment, a: argparse.Namespace) -> Data
             'key.format' = 'raw',
             'key.fields' = 'k',
             'value.format' = 'raw',
-            'value.fields-include' = 'EXCEPT_KEY'
+            'value.fields-include' = 'EXCEPT_KEY'{sql_kafka_properties(kafka_properties(a))}
         )
     """)
     # kafka_ts (rowtime) is kept so to_data_stream carries timestamps + watermarks
@@ -335,8 +349,14 @@ def kafka_source(env: StreamExecutionEnvironment, a: argparse.Namespace) -> Data
     return t_env.to_data_stream(table)
 
 
+def kafka_properties(a: argparse.Namespace) -> dict[str, str]:
+    """Auth (plaintext locally, MSK IAM on AWS) + --kafka-property overrides."""
+    return java_properties(a.kafka_auth, parse_kv(a.kafka_property))
+
+
 def kafka_sink(a: argparse.Namespace, topic: str, name: str) -> KafkaSink:
-    return (
+    exactly_once = a.delivery_guarantee == "exactly-once"
+    builder = (
         KafkaSink.builder()
         .set_bootstrap_servers(a.bootstrap_servers)
         .set_record_serializer(
@@ -345,12 +365,16 @@ def kafka_sink(a: argparse.Namespace, topic: str, name: str) -> KafkaSink:
             .set_value_serialization_schema(SimpleStringSchema())
             .build()
         )
-        .set_delivery_guarantee(DeliveryGuarantee.EXACTLY_ONCE)
+        .set_delivery_guarantee(
+            DeliveryGuarantee.EXACTLY_ONCE if exactly_once else DeliveryGuarantee.AT_LEAST_ONCE
+        )
         .set_transactional_id_prefix(f"{a.group_id}-{name}")
-        # must be <= broker transaction.max.timeout (Redpanda default 15 min)
+        # must be <= broker transaction.max.timeout (Kafka/Redpanda default 15 min)
         .set_property("transaction.timeout.ms", "600000")
-        .build()
     )
+    for key, value in kafka_properties(a).items():
+        builder = builder.set_property(key, value)
+    return builder.build()
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -368,19 +392,51 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--out-of-orderness-minutes", type=int, default=60)
     p.add_argument("--checkpoint-interval-ms", type=int, default=10_000)
     p.add_argument("--source-idle-timeout-s", type=int, default=30, help="0 = disabled")
-    return p.parse_args(argv)
+    # AWS (Managed Flink + MSK Serverless + Glue Schema Registry); defaults = local stack
+    p.add_argument("--kafka-auth", choices=AUTH_MODES, default=e("KAFKA_AUTH", "plaintext"))
+    p.add_argument(
+        "--kafka-property",
+        action="append",
+        default=[],
+        metavar="K=V",
+        help="extra Kafka client property for source and sinks (repeatable)",
+    )
+    p.add_argument("--registry-kind", choices=["confluent", "glue"], default="confluent")
+    p.add_argument("--glue-registry", default="insurance-claims")
+    p.add_argument("--aws-region", default=e("AWS_REGION"))
+    p.add_argument(
+        "--delivery-guarantee",
+        choices=["exactly-once", "at-least-once"],
+        default="exactly-once",
+        help="at-least-once is safe downstream: dedup + MERGE on event_id",
+    )
+    p.add_argument(
+        "--metrics-scope",
+        default=None,
+        help="root metric group; 'KinesisAnalytics' on Managed Flink",
+    )
+    return p.parse_args(argv)  # fmt: skip
 
 
 def main(argv: Sequence[str] | None = None) -> None:
+    if argv is None:
+        argv = msf_argv()  # Managed Flink: runtime properties instead of a command line
     a = parse_args(argv)
     env = StreamExecutionEnvironment.get_execution_environment()
+    # On Managed Flink checkpointing is owned by the service configuration (Terraform)
     env.enable_checkpointing(a.checkpoint_interval_ms, CheckpointingMode.EXACTLY_ONCE)
 
-    registry, reader = a.schema_registry, _reader_schema()
+    settings, reader = _registry_settings(a), _reader_schema()
+
+    def decoder_factory() -> AvroDecoder:  # runs in the Python worker, after unpickling
+        registry = settings.build()
+        return AvroDecoder(registry.fetch, reader, registry.wire)
+
     outputs = build_pipeline(
         kafka_source(env, a),
-        decoder_factory=lambda: ConfluentAvroDecoder(http_schema_fetcher(registry), reader),
+        decoder_factory=decoder_factory,
         rules_path=a.rules,
+        metrics_scope=a.metrics_scope,
     )
     for stream, topic, name in (
         (outputs.validated, a.validated_topic, "validated"),
@@ -392,8 +448,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     env.execute("insurance-claims-rules")
 
 
+def _registry_settings(a: argparse.Namespace) -> RegistrySettings:
+    return RegistrySettings(a.registry_kind, a.schema_registry, a.glue_registry, a.aws_region)
+
+
 def _reader_schema() -> str:
-    from generator.serde import load_schema_str
+    from clients.schema import load_schema_str
 
     return load_schema_str()
 
