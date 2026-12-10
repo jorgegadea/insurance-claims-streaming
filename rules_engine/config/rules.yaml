@@ -1,0 +1,38 @@
+# Versioned rules config. Change => bump rule `version` so outputs stay traceable
+# (rule_id + rule_version travel with every RuleResult into the alerts topic and Silver).
+version: 1
+rules:
+  - id: claim_outside_policy_period
+    class: ClaimOutsidePolicyPeriod
+    severity: high
+    version: 1
+
+  - id: claim_exceeds_coverage
+    class: ClaimExceedsCoverage
+    severity: high
+    version: 1
+    params:
+      tolerance: 1.0
+
+  - id: high_claim_frequency
+    class: HighClaimFrequency
+    severity: medium
+    version: 1
+    params:
+      max_claims: 3
+      window_days: 30
+
+  - id: early_claim
+    class: EarlyClaim
+    severity: medium
+    version: 1
+    params:
+      min_days: 15
+
+  - id: suspicious_round_amount
+    class: SuspiciousRoundAmount
+    severity: low
+    version: 1
+    params:
+      multiple: 1000
+      min_amount: 5000
