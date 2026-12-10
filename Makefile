@@ -1,4 +1,4 @@
-.PHONY: install lint typecheck test cov check test-flink test-spark generate up submit produce verify lake verify-lake sql demo chaos status cancel logs down
+.PHONY: install lint typecheck test cov check test-flink test-spark generate up submit produce verify verify-metrics lake verify-lake dq dlq-replay sql demo chaos status cancel logs down
 
 COMPOSE := docker compose
 RUN_DIR := /data/run
@@ -51,17 +51,27 @@ verify:
 	$(COMPOSE) run --rm tools python -m tools.verify_run \
 		--labels $(RUN_DIR)/labels.jsonl --summary $(RUN_DIR)/summary.json
 
+verify-metrics:  ## Prometheus counters vs ground truth (dashboards show the truth)
+	$(COMPOSE) run --rm tools python -m tools.verify_metrics \
+		--labels $(RUN_DIR)/labels.jsonl --summary $(RUN_DIR)/summary.json
+
 lake:  ## Kafka -> Bronze -> Silver (MERGE) -> Gold, availableNow
 	$(COMPOSE) run --rm spark python -m spark_jobs all
 
 verify-lake:
 	$(COMPOSE) run --rm spark python -m spark_jobs check --labels $(RUN_DIR)/labels.jsonl
 
+dlq-replay:  ## DLQ triage (dry run); APPLY=1 re-produces repairable records to raw
+	$(COMPOSE) run --rm tools python -m tools.dlq_replay --export /data/dlq $(if $(APPLY),--apply,)
+
+dq:  ## data quality suite on Silver/Gold (spark_jobs/config/quality.yaml)
+	$(COMPOSE) run --rm spark python -m spark_jobs dq
+
 Q ?= SELECT * FROM gold_agg_claims_monthly ORDER BY year_month, product
 sql:  ## make sql Q="SELECT ..."  (views: bronze_*, silver_*, gold_*)
 	$(COMPOSE) run --rm spark python -m spark_jobs sql "$(Q)"
 
-demo: up submit produce verify lake verify-lake
+demo: down up submit produce verify verify-metrics lake verify-lake dq  ## clean slate every time
 
 chaos:  ## kill -9 the TaskManager mid-stream, then verify (fresh stack: make down up submit chaos)
 	./scripts/chaos.sh
@@ -75,5 +85,5 @@ cancel:
 logs:
 	$(COMPOSE) logs -f --tail=100 jobmanager taskmanager
 
-down:
-	$(COMPOSE) down -v
+down:  ## --profile tools: also remove the lake volume (stale Spark checkpoints vs a new Kafka)
+	$(COMPOSE) --profile tools down -v

@@ -48,8 +48,10 @@ jobs:
       - run: make submit
       - run: make produce
       - run: make verify
+      - run: make verify-metrics
       - run: make lake
       - run: make verify-lake
+      - run: make dq
       - if: failure()
         run: docker compose logs --tail=300 jobmanager taskmanager
       - if: always()
