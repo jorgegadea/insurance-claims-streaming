@@ -63,7 +63,9 @@ def consume(
             msg = c.poll(1.0)
             now = time.monotonic()
             if msg is not None and msg.error() is None:
-                out[by_topic[msg.topic()]].append(json.loads(msg.value()))
+                topic, value = msg.topic(), msg.value()
+                if topic is not None and value is not None:  # skip tombstones
+                    out[by_topic[topic]].append(json.loads(value))
                 last = now
             done = len(out["validated"]) >= expected_valid - MAX_PENDING
             if (done and now - last > idle_s) or now - start > timeout_s:
