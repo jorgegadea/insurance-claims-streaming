@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
@@ -62,3 +63,18 @@ def test_semantic_errors_have_stable_reason(record, reason):
     with pytest.raises(InvalidEventError) as exc:
         event_from_record(record)
     assert exc.value.reason == reason
+
+
+def test_reason_codes_are_catalogued():
+    """Metrics pre-register one counter per code: an uncatalogued code would land in 'other'."""
+    import inspect
+
+    import flink_jobs.core.decoder as dec
+    import rules_engine.mapping as mp
+    from flink_jobs.core.decoder import DECODE_REASONS
+    from rules_engine.mapping import VALIDATION_REASONS
+
+    for module, catalog in ((dec, DECODE_REASONS), (mp, VALIDATION_REASONS)):
+        src = inspect.getsource(module)
+        used = set(re.findall(r'(?:DecodeError|InvalidEventError)\("([a-z_]+)"', src))
+        assert used == set(catalog), (module.__name__, used ^ set(catalog))

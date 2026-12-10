@@ -26,6 +26,9 @@ from fastavro import parse_schema, schemaless_reader
 MAGIC_BYTE = 0
 HEADER_SIZE = 5
 
+# Stable DLQ reason codes (stage=deserialize). Metrics pre-register one counter per code.
+DECODE_REASONS = ("empty_value", "not_confluent_avro", "avro_decode_error", "unknown_schema_id")
+
 SchemaFetcher = Callable[[int], str | None]  # None => schema id does not exist
 
 

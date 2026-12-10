@@ -16,6 +16,17 @@ from rules_engine.models import EventType, InsuranceEvent
 
 _AMOUNT_REQUIRED = frozenset({EventType.CLAIM_OPENED, EventType.CLAIM_PAID})
 
+# Stable DLQ reason codes (stage=validate). Metrics pre-register one counter per code.
+VALIDATION_REASONS = (
+    "missing_or_invalid_field",
+    "naive_event_time",
+    "payload_type_mismatch",
+    "missing_amount",
+    "negative_amount",
+    "invalid_policy_period",
+    "non_positive_coverage",
+)
+
 
 class InvalidEventError(ValueError):
     """Semantic validation failure. `reason` is a stable code used in the DLQ."""

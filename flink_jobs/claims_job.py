@@ -16,6 +16,7 @@ Run: flink run -py flink_jobs/claims_job.py [--help]
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 from collections.abc import Callable, Iterable, Sequence
@@ -30,6 +31,7 @@ from pyflink.datastream import (
     CheckpointingMode,
     DataStream,
     KeyedProcessFunction,
+    MapFunction,
     OutputTag,
     ProcessFunction,
     RuntimeContext,
@@ -40,13 +42,19 @@ from pyflink.datastream.connectors.kafka import KafkaRecordSerializationSchema, 
 from pyflink.datastream.state import StateTtlConfig, ValueStateDescriptor
 from pyflink.table import StreamTableEnvironment
 
-from flink_jobs.core.decoder import ConfluentAvroDecoder, DecodeError, http_schema_fetcher
+from flink_jobs.core.decoder import (
+    DECODE_REASONS,
+    ConfluentAvroDecoder,
+    DecodeError,
+    http_schema_fetcher,
+)
 from flink_jobs.core.envelope import Envelope, SourcePosition, parse
 from flink_jobs.core.processor import Kind, Output, PolicyProcessor
 from flink_jobs.core.serialize import dlq_payload, to_json
 from flink_jobs.core.state import PolicyState
 from rules_engine.engine import RulesEngine
-from rules_engine.mapping import InvalidEventError
+from rules_engine.mapping import VALIDATION_REASONS, InvalidEventError
+from rules_engine.models import Decision
 from rules_engine.registry import DEFAULT_CONFIG, load_rules
 
 log = logging.getLogger(__name__)
@@ -73,8 +81,23 @@ class Parse(ProcessFunction):  # type: ignore[misc]
     def open(self, runtime_context: RuntimeContext) -> None:
         self._decoder = self._factory()
         metrics = runtime_context.get_metrics_group()
-        self._dlq = metrics.counter("dlq_records")
         self._ok = metrics.counter("parsed_records")
+        # one series per (stage, reason): a spike in one code points at one producer bug.
+        # Note: PyFlink exports a Python counter only after its first inc(), so dashboards
+        # and alert rules use `or vector(0)` rather than relying on zero-valued series.
+        self._dlq = {
+            (stage, reason): metrics.add_group("dlq_stage", stage)
+            .add_group("dlq_reason", reason)
+            .counter("dlq_records")
+            for stage, reasons in (
+                ("deserialize", DECODE_REASONS),
+                ("validate", VALIDATION_REASONS),
+            )
+            for reason in (*reasons, "other")
+        }
+
+    def _dlq_inc(self, stage: str, reason: str) -> None:
+        self._dlq.get((stage, reason), self._dlq[(stage, "other")]).inc()
 
     def process_element(self, row: Any, ctx: ProcessFunction.Context) -> Iterable[Any]:
         raw = bytes(row[1]) if row[1] is not None else None
@@ -82,11 +105,11 @@ class Parse(ProcessFunction):  # type: ignore[misc]
         try:
             env = parse(raw, self._decoder, src)
         except DecodeError as exc:
-            self._dlq.inc()
+            self._dlq_inc("deserialize", exc.reason)
             yield DLQ_TAG, to_json(dlq_payload(raw, src, "deserialize", exc.reason, exc.detail))
             return
         except InvalidEventError as exc:
-            self._dlq.inc()
+            self._dlq_inc("validate", exc.reason)
             yield (
                 DLQ_TAG,
                 to_json(dlq_payload(raw, src, "validate", exc.reason, str(exc), exc.event_id)),
@@ -140,9 +163,9 @@ class EvaluateRules(KeyedProcessFunction):  # type: ignore[misc]
         self._state = runtime_context.get_state(
             ValueStateDescriptor("policy_state", Types.PICKLED_BYTE_ARRAY())
         )
-        metrics = runtime_context.get_metrics_group()
-        self._alerts = metrics.counter("alerts")
-        self._late = metrics.counter("late_events")
+        # No metrics here: most outputs are emitted from on_timer, and PyFlink (1.20) does not
+        # report Python metrics updated inside timer callbacks. Counting happens in the
+        # chained MetricsTap operators on the output streams instead (see build_pipeline).
 
     def process_element(self, env: Envelope, ctx: KeyedProcessFunction.Context) -> Iterable[Any]:
         st: PolicyState = self._state.value() or PolicyState()
@@ -167,11 +190,45 @@ class EvaluateRules(KeyedProcessFunction):  # type: ignore[misc]
             if o.kind is Kind.VALIDATED:
                 yield payload
             elif o.kind is Kind.ALERT:
-                self._alerts.inc()
                 yield ALERTS_TAG, payload
             else:
-                self._late.inc()
                 yield LATE_TAG, payload
+
+
+class MetricsTap(MapFunction):  # type: ignore[misc]
+    """Pass-through on an output stream that counts records by a JSON field.
+
+    `labels` are the expected values; anything else is counted as "other" (a new rule or
+    decision that the dashboards don't know yet). Rule hits count every failed rule of an
+    alert. Exported series appear after their first increment (PyFlink behaviour).
+    """
+
+    def __init__(self, metric: str, label: str, field: str, labels: Sequence[str]) -> None:
+        self._metric, self._label, self._field, self._labels = metric, label, field, labels
+
+    def open(self, runtime_context: RuntimeContext) -> None:
+        group = runtime_context.get_metrics_group()
+        self._total = group.counter(f"{self._metric}_total")
+        self._by = {
+            v: group.add_group(self._label, v).counter(self._metric)
+            for v in (*self._labels, "other")
+        }
+
+    def map(self, value: str) -> str:
+        self._total.inc()
+        record = json.loads(value)
+        if self._field == "failed_rules":
+            values = [f["rule_id"] for f in record["failed_rules"]]
+        else:
+            values = [record.get(self._field)]
+        for v in values:
+            self._by.get(v, self._by["other"]).inc()
+        return value
+
+
+def _tap(stream: DataStream, name: str, tap: MetricsTap) -> DataStream:
+    # stateless: no uid (PyFlink fuses consecutive Python operators; a uid here collides)
+    return stream.map(tap, output_type=Types.STRING()).name(name)
 
 
 # ---------------------------------------------------------------------------- pipeline
@@ -226,12 +283,17 @@ def build_pipeline(
         .name("rules")
         .uid("rules")
     )
+    rule_ids = [r.rule_id for r in load_rules(rules_path)]
+    decisions = [d.value for d in Decision]
     return Outputs(
-        validated=evaluated,
-        alerts=evaluated.get_side_output(ALERTS_TAG),
-        late=evaluated.get_side_output(LATE_TAG),
+        validated=_tap(evaluated, "metrics-decisions",
+                       MetricsTap("decisions", "decision", "decision", decisions)),
+        alerts=_tap(evaluated.get_side_output(ALERTS_TAG), "metrics-rule-hits",
+                    MetricsTap("rule_hits", "rule_id", "failed_rules", rule_ids)),
+        late=_tap(evaluated.get_side_output(LATE_TAG), "metrics-late",
+                  MetricsTap("late_events", "event_type", "event_type", [])),
         dlq=parsed.get_side_output(DLQ_TAG),
-    )
+    )  # fmt: skip
 
 
 # ------------------------------------------------------------------------- production
