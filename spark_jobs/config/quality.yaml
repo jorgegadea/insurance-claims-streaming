@@ -1,0 +1,94 @@
+# Data quality suite for the lake. Each check counts the rows that VIOLATE it.
+#   severity: error -> `make dq` fails (block downstream consumers)
+#             warn  -> reported and stored, does not fail
+# Check types: unique, not_null, accepted_values, range, relationship, condition, sql.
+# Results are appended to <lake>/quality/results (Delta) with the run id.
+version: 1
+checks:
+  # ---------------------------------------------------------------- silver.events
+  - {table: silver_events, check: unique, column: event_id, severity: error}
+  - {table: silver_events, check: not_null, columns: [event_id, event_type, event_time, policy_id, decision], severity: error}
+  - table: silver_events
+    check: accepted_values
+    column: event_type
+    values: [policy_created, policy_updated, claim_opened, claim_updated, claim_paid, claim_rejected]
+    severity: error
+  - {table: silver_events, check: accepted_values, column: decision, values: [accept, flag, reject], severity: error}
+  - {table: silver_events, check: range, column: amount, min: 0, severity: error}
+  - name: claim_events_have_claim_id
+    table: silver_events
+    check: condition
+    violation: "event_type LIKE 'claim_%' AND claim_id IS NULL"
+    severity: error
+  - name: policy_events_have_positive_coverage
+    table: silver_events
+    check: condition
+    violation: "event_type LIKE 'policy_%' AND (coverage_limit IS NULL OR coverage_limit <= 0)"
+    severity: error
+  - name: decision_matches_failed_rules
+    description: accept <=> no failed rule (the decision is derived from the rules)
+    table: silver_events
+    check: condition
+    violation: "(decision = 'accept') <> (size(failed_rule_ids) = 0)"
+    severity: error
+  - name: no_future_dated_events
+    description: future timestamps poison watermarks (ADR 0003); should be stopped at the broker
+    table: silver_events
+    check: condition
+    violation: "event_time > current_timestamp() + INTERVAL 1 DAY"
+    severity: warn
+
+  # ---------------------------------------------------------------- silver.claims
+  - {table: silver_claims, check: unique, column: claim_id, severity: error}
+  - {table: silver_claims, check: accepted_values, column: status, values: [open, paid, rejected], severity: error}
+  - name: closed_after_opened
+    table: silver_claims
+    check: condition
+    violation: "closed_at < opened_at"
+    severity: error
+  - name: closed_status_has_closed_at
+    table: silver_claims
+    check: condition
+    violation: "status <> 'open' AND closed_at IS NULL"
+    severity: error
+  - name: paid_amount_only_when_paid
+    table: silver_claims
+    check: condition
+    violation: "paid_amount IS NOT NULL AND status <> 'paid'"
+    severity: error
+  - name: claims_without_opening
+    description: updates/closures whose claim_opened has not arrived (late or lost upstream)
+    table: silver_claims
+    check: condition
+    violation: "opened_at IS NULL"
+    severity: warn
+
+  # ---------------------------------------------------------------- silver.alerts
+  - {table: silver_alerts, check: unique, column: alert_id, severity: error}
+  - {table: silver_alerts, check: relationship, column: event_id, to: silver_events, to_column: event_id, severity: error}
+
+  # ---------------------------------------------------------------- gold
+  - {table: gold_fact_claim, check: unique, column: claim_id, severity: error}
+  - {table: gold_fact_claim, check: relationship, column: policy_sk, to: gold_dim_policy, to_column: policy_sk, severity: error}
+  - {table: gold_fact_claim, check: relationship, column: opened_date_key, to: gold_dim_date, to_column: date_key, severity: error}
+  - {table: gold_fact_claim, check: relationship, column: closed_date_key, to: gold_dim_date, to_column: date_key, severity: error}
+  - {table: gold_fact_claim, check: range, column: days_to_close, min: 0, severity: error}
+  - {table: gold_dim_policy, check: unique, column: policy_sk, severity: error}
+  - name: scd2_validity_ordered
+    table: gold_dim_policy
+    check: condition
+    violation: "valid_to IS NOT NULL AND valid_to <= valid_from"
+    severity: error
+  - name: scd2_one_current_version
+    table: gold_dim_policy
+    check: sql
+    sql: >
+      SELECT count(*) FROM (SELECT policy_id FROM gold_dim_policy
+      GROUP BY policy_id HAVING sum(CAST(is_current AS INT)) <> 1)
+    severity: error
+  - name: fraud_flag_rate_plausible
+    description: a jump in flagged claims is more often a rule/data bug than a fraud wave
+    table: gold_fact_claim
+    check: sql
+    sql: "SELECT CASE WHEN avg(CAST(is_flagged AS DOUBLE)) > 0.15 THEN 1 ELSE 0 END FROM gold_fact_claim"
+    severity: warn

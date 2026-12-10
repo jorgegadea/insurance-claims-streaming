@@ -67,4 +67,5 @@ class Lake:
         out = {f"bronze_{t}": self.path("bronze", t) for t in self.BRONZE_TOPICS}
         out |= {f"silver_{t}": self.path("silver", t) for t in self.SILVER}
         out |= {f"gold_{t}": self.path("gold", t) for t in self.GOLD}
+        out["quality_results"] = self.path("quality", "results")
         return out
