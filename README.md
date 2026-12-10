@@ -1,5 +1,7 @@
 # insurance-claims-streaming
 
+[![ci](https://github.com/jorgegadea/insurance-claims-streaming/actions/workflows/ci.yml/badge.svg)](https://github.com/jorgegadea/insurance-claims-streaming/actions/workflows/ci.yml)
+
 Real-time insurance claims pipeline: synthetic policy/claim events → **Kafka (Avro + Schema
 Registry)** → **Flink** (dedup, event-time ordering, stateful fraud rules, DLQ,
 exactly-once) → **Spark → Delta Lake** medallion with a **Kimball** Gold layer. Runs locally
@@ -47,6 +49,23 @@ On Windows without `make`, run `powershell -ExecutionPolicy Bypass -File scripts
 |---|---|
 | Flink Web UI | http://localhost:8081 |
 | Redpanda Console (topics, messages, schemas) | http://localhost:8080 |
+
+The job running in the Flink UI: parse + DLQ, dedup keyed by `event_id`, and rules keyed by
+`policy_id` with four exactly-once sinks. The low watermark is per partition.
+
+![Flink job graph](docs/img/flink-job-graph.png)
+
+An alert in Redpanda Console. Note `Transactional: true`: it was written inside a Kafka
+transaction that Flink committed on a checkpoint. It carries the rule, its version and the
+reason.
+
+![Alert message](docs/img/alert-message.png)
+
+<details><summary>Topics after a run</summary>
+
+![Redpanda topics](docs/img/redpanda-topics.png)
+
+</details>
 
 Output of `make demo` (and of `make chaos`, which is identical):
 
@@ -183,6 +202,66 @@ make test-spark         # Silver/Gold on local Spark + Delta (JVM + Python 3.11)
 - **CI** runs four jobs: unit tests, Flink integration, Spark, and an e2e run of the full
   Docker stack (Kafka and lake checks).
 
+## What I'd do in production
+
+The demo proves the semantics. Running this for real would add the following.
+
+**Monitoring and alerting (SLOs first).**
+- **Freshness.** Watch consumer lag on `insurance.events.raw` (records and seconds) and the
+  watermark lag (wall clock minus current watermark). Alert when it exceeds the
+  out-of-orderness bound plus the checkpoint interval for more than 5 minutes.
+- **Flink health.** Track checkpoint duration, size and failures, backpressure / busy
+  time per operator, restarts, and state size per operator. A checkpoint failing twice in a
+  row means transactions are piling up, so page someone.
+- **Data health.** Alert on the DLQ rate by `reason` (a spike in `not_confluent_avro`
+  usually means a misconfigured producer), the late-event rate, and alert volume per
+  rule compared with its baseline (a rule that suddenly fires 10× is more often a bug than
+  fraud).
+- **Lake.** Watch streaming query progress (batch duration, input rows/s), the time since
+  the last successful Gold build, and Delta table file counts.
+- **Tooling.** Flink and Spark metrics to Prometheus (or CloudWatch on AWS), Grafana
+  dashboards, and alerts routed to on-call. Logs as structured JSON with `event_id` /
+  `policy_id` for tracing.
+
+**Scaling.**
+- Partitions are keyed by `policy_id`, so throughput scales with partitions. **Adding
+  partitions remaps keys and breaks per-policy ordering** for in-flight data. Size the
+  topic for ~2 years of growth, or migrate via a new topic and a dual-write cutover.
+- Flink: parallelism ≤ partitions, RocksDB state backend with incremental checkpoints, and
+  rescaling from savepoints. If Python UDF overhead dominates, port Parse/Dedup to
+  Java/SQL and keep Python for the rules.
+- Spark: EMR Serverless with autoscaling, liquid clustering on Silver keys, and scheduled
+  `OPTIMIZE` / `VACUUM`.
+
+**Operations.**
+- **Deploys.** Upgrade jobs with stop-with-savepoint, then deploy and restore. Keep
+  operator `uid`s stable (they already are). `PolicyState` is pickled, so a change to it
+  needs a state migration or a fresh start with replay.
+- **Backfills and replays.**
+  - Kafka retention is sized for the worst recovery window. For longer replays, rebuild
+    from Bronze.
+  - Silver MERGEs are idempotent, so replays are safe by construction.
+  - Rule changes are applied going forward (`rule_version` is stored), with a batch
+    backfill job reusing `rules_engine` when history must be re-evaluated.
+- **DLQ reprocessing.** A tool to fix or replay DLQ records back to the raw topic after
+  the producer bug is fixed. The DLQ keeps raw bytes plus partition/offset for this.
+- **Runbook.** Steps for consumer lag growing, DLQ spike, checkpoint failures, a job
+  restart loop, and the Registry being down (the job fails over by design).
+
+**Security and governance.**
+- MSK with IAM auth and TLS. No static credentials anywhere: IAM roles for Flink/EMR, and
+  Secrets Manager for any third-party secret.
+- Schema Registry with compatibility enforced in CI: producers register schemas only
+  through the pipeline, and `auto.register.schemas=false`.
+- Broker-side `log.message.timestamp.after.max.ms` to reject future-dated records,
+  because they would poison watermarks (ADR 0003).
+- Lake: Glue Data Catalog + Lake Formation permissions, PII tagging (none today: the
+  generator emits no personal data on purpose), S3 encryption and lifecycle rules.
+
+**Environments and delivery.** dev / staging / prod via Terraform workspaces or separate
+state, CI deploying jobs with savepoint-based upgrades, and the e2e suite run against
+staging before promotion.
+
 ## Known limitations
 
 - Alert latency is the out-of-orderness bound (60 min of event time) plus one checkpoint.
@@ -205,5 +284,5 @@ make test-spark         # Silver/Gold on local Spark + Delta (JVM + Python 3.11)
 - [x] Phase 2: Avro schema + semantic validation + synthetic generator with ground truth
 - [x] Phase 3: Docker Compose (Redpanda, Schema Registry, Flink) + PyFlink job, exactly-once, chaos test
 - [x] Phase 4: Spark → Delta Bronze/Silver (idempotent MERGE) → Gold (Kimball, SCD2)
-- [ ] Phase 5: data quality checks + observability (Prometheus/Grafana) + runbook
+- [ ] Phase 5: data quality checks + observability (Prometheus/Grafana) + runbook + DLQ replay tool
 - [ ] Phase 6: Terraform (AWS: MSK Serverless, Managed Flink, EMR Serverless) + cost notes
