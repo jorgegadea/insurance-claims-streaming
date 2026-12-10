@@ -13,3 +13,4 @@ htmlcov/
 .terraform.lock.hcl
 checkpoints/
 spark-warehouse/
+data/
